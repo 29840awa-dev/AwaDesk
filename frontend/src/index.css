@@ -1,0 +1,694 @@
+@import "tailwindcss";
+
+@property --lyric-active {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(255, 255, 255, 1);
+}
+
+@property --lyric-dim {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(255, 255, 255, 0.42);
+}
+
+@property --lyric-sub {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(255, 255, 255, 0.7);
+}
+
+@property --lyric-shadow {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(0, 0, 0, 0.8);
+}
+
+* {
+  box-sizing: border-box;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: transparent !important;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.lyric-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  --lyric-active: rgba(255, 255, 255, 1);
+  --lyric-dim: rgba(255, 255, 255, 0.42);
+  --lyric-sub: rgba(255, 255, 255, 0.72);
+  --lyric-shadow: rgba(0, 0, 0, 0.8);
+  --lyric-shadow-y: 2px;
+  --lyric-shadow-blur: 6px;
+  --lyric-glow-rgb: 255, 255, 255;
+  transition:
+    --lyric-active 300ms ease,
+    --lyric-dim 300ms ease,
+    --lyric-sub 300ms ease,
+    --lyric-shadow 300ms ease,
+    opacity 320ms ease;
+}
+
+.lyric-root.theme-light-text {
+  --lyric-active: rgba(255, 255, 255, 1);
+  --lyric-dim: rgba(255, 255, 255, 0.42);
+  --lyric-sub: rgba(255, 255, 255, 0.74);
+  --lyric-shadow: rgba(0, 0, 0, 0.82);
+  --lyric-shadow-y: 2px;
+  --lyric-shadow-blur: 6px;
+  --lyric-glow-rgb: 255, 255, 255;
+}
+
+.lyric-root.theme-dark-text {
+  --lyric-active: rgba(20, 24, 34, 1);
+  --lyric-dim: rgba(20, 24, 34, 0.36);
+  --lyric-sub: rgba(20, 24, 34, 0.64);
+  --lyric-shadow: rgba(255, 255, 255, 0.94);
+  --lyric-shadow-y: 1px;
+  --lyric-shadow-blur: 5px;
+  --lyric-glow-rgb: 20, 24, 34;
+}
+
+.lyric-root.is-hidden-pause {
+  opacity: 0;
+}
+
+.lyric-root.is-unlocked {
+  cursor: move;
+  border: 1.5px dashed rgba(129, 140, 248, 0.78);
+  border-radius: 16px;
+  background: rgba(15, 23, 42, 0.16);
+}
+
+.lyric-drag-banner {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.82);
+  color: rgba(255, 255, 255, 0.95);
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  pointer-events: none;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.lyric-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  padding: 0 26px;
+}
+
+.lyric-track {
+  position: relative;
+  width: 100%;
+  will-change: transform;
+}
+
+.lyric-line-slot {
+  padding: 9px 4px;
+}
+
+.lyric-line {
+  line-height: 1.38;
+  letter-spacing: 0.015em;
+  transition:
+    opacity 760ms ease,
+    transform 780ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 760ms ease;
+}
+
+.lyric-line.is-near {
+  will-change: transform, opacity, filter;
+}
+
+.lyric-main-text {
+  padding: 6px 0;
+  word-break: break-word;
+}
+
+.lyric-solid-active {
+  color: var(--lyric-active);
+  transition: color 300ms ease;
+}
+
+.lyric-solid-dim {
+  color: var(--lyric-active);
+  transition: color 300ms ease;
+}
+
+.karaoke-word {
+  display: inline-block;
+  white-space: pre-wrap;
+  color: transparent;
+  background-image: linear-gradient(
+    90deg,
+    var(--lyric-active) calc(var(--p, 0) * 124% - 24%),
+    var(--lyric-dim) calc(var(--p, 0) * 124%)
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  transform-origin: center 70%;
+}
+
+.lyric-line.is-active .karaoke-word {
+  will-change: transform;
+}
+
+.lyric-line.is-inactive .karaoke-word {
+  transition: transform 720ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lyric-sub-text {
+  margin-top: 4px;
+  line-height: 1.35;
+  color: var(--lyric-sub);
+  font-weight: 400;
+  transition: color 300ms ease, opacity 760ms ease;
+}
+
+.interlude-dots-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.58);
+  transition:
+    opacity 420ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 420ms cubic-bezier(0.4, 0, 0.2, 1);
+  filter: drop-shadow(0 var(--lyric-shadow-y) var(--lyric-shadow-blur) var(--lyric-shadow));
+}
+
+.interlude-dots-wrap.is-visible {
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity 500ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 500ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.interlude-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background-color: var(--lyric-active);
+  opacity: 0.26;
+  transform: scale(0.76);
+  transition: background-color 300ms ease;
+}
+
+.interlude-dots-wrap.is-visible .interlude-dot {
+  will-change: transform, opacity;
+}
+
+.lyric-fallback-wrap {
+  position: absolute;
+  top: 44%;
+  left: 26px;
+  right: 26px;
+  transform: translateY(-50%);
+  filter: drop-shadow(0 var(--lyric-shadow-y) var(--lyric-shadow-blur) var(--lyric-shadow));
+}
+
+.lyric-fallback-title {
+  color: var(--lyric-active);
+  font-weight: 600;
+  line-height: 1.4;
+  transition: color 300ms ease;
+}
+
+.lyric-fallback-sub {
+  margin-top: 8px;
+  color: var(--lyric-sub);
+  font-weight: 400;
+  transition: color 300ms ease;
+}
+
+.lyric-empty-state {
+  width: 100%;
+  height: 100%;
+}
+
+/* ==========================================================================
+   Stage 2 Bento: 6-Block Left Cover + Right 2x2 Staggered Grid (/song)
+   ========================================================================== */
+
+@property --np-surface {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(46, 44, 42, 0.92);
+}
+
+@property --np-accent {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #d49b54;
+}
+
+@property --np-text {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #e4ddd3;
+}
+
+@property --np-subtext {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(228, 221, 211, 0.74);
+}
+
+@property --np-track {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(228, 221, 211, 0.18);
+}
+
+@property --np-glow {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(212, 155, 84, 0.22);
+}
+
+.bento-root {
+  width: 100%;
+  height: 100%;
+  padding: 7px 6px 8px 6px;
+  display: flex;
+  flex-direction: column;
+  background: transparent;
+  font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
+  transition:
+    --np-surface 500ms ease,
+    --np-accent 500ms ease,
+    --np-text 500ms ease,
+    --np-subtext 500ms ease,
+    --np-track 500ms ease,
+    --np-glow 500ms ease;
+}
+
+.bento-root.is-draggable {
+  cursor: move;
+}
+
+/* Top Main Row: 110px tall, clean 8px transparent gap */
+.bento-top-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  height: 110px;
+  width: 100%;
+}
+
+/* Block 1: 110x110 Square Album Cover with subtle same-hue outer glow */
+.bento-cover-block {
+  position: relative;
+  flex: 0 0 110px;
+  width: 110px;
+  height: 110px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--np-surface);
+  box-shadow:
+    0 4px 12px rgba(0, 0, 0, 0.28),
+    0 0 14px var(--np-glow);
+  transition:
+    transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 500ms ease;
+}
+
+.bento-cover-block.is-paused {
+  transform: scale(0.97);
+}
+
+.bento-root.is-draggable .bento-cover-block,
+.bento-root.is-draggable .bento-info-block,
+.bento-root.is-draggable .bento-battery-block,
+.bento-root.is-draggable .bento-wave-block,
+.bento-root.is-draggable .bento-volume-block,
+.bento-root.is-draggable .bento-progress-block {
+  box-shadow: 0 0 0 1.5px var(--np-accent);
+}
+
+.bento-cover-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 380ms ease;
+}
+
+.bento-cover-img.is-loaded {
+  opacity: 1;
+}
+
+.bento-cover-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--np-subtext);
+}
+
+@keyframes bentoDiscSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.bento-disc-spin {
+  animation: bentoDiscSpin 10s linear infinite;
+}
+
+.bento-drag-tag {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  z-index: 4;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(18, 18, 20, 0.78);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+}
+
+/* Right 2x2 Staggered Bento Grid: (~305px | 122px) x (62px | 40px), gap 8px */
+.bento-grid {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 110px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 122px;
+  grid-template-rows: 62px 40px;
+  gap: 8px;
+}
+
+/* Block 2: Mid-Top Pure Song Title & Artist (~305x62) */
+.bento-info-block {
+  min-width: 0;
+  border-radius: 10px;
+  background: var(--np-surface);
+  padding: 0 15px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
+  transition: background-color 500ms ease, box-shadow 260ms ease;
+}
+
+.bento-title-wrap {
+  width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  mask-image: linear-gradient(90deg, black 0%, black 92%, transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, black 0%, black 92%, transparent 100%);
+}
+
+.bento-title-text {
+  display: inline-block;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.24;
+  letter-spacing: -0.005em;
+  color: var(--np-text);
+  transition: color 500ms ease;
+}
+
+.bento-title-text.is-idle {
+  font-size: 15.5px;
+  font-weight: 600;
+}
+
+@keyframes bentoTitleMarquee {
+  0%, 16% { transform: translateX(0); }
+  66%, 84% { transform: translateX(var(--marquee-dist, -40px)); }
+  100% { transform: translateX(0); }
+}
+
+.bento-title-text.is-marquee {
+  animation: bentoTitleMarquee var(--marquee-dur, 10s) ease-in-out infinite;
+}
+
+.bento-artist-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bento-artist-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.25;
+  color: var(--np-subtext);
+  transition: color 500ms ease;
+}
+
+.bento-pause-tag {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--np-text);
+  background: var(--np-track);
+}
+
+/* Block 3: Top-Right Independent Headphone Battery Card (122x62) */
+.bento-battery-block {
+  min-width: 0;
+  border-radius: 10px;
+  background: var(--np-surface);
+  padding: 0 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
+  transition: background-color 500ms ease, box-shadow 260ms ease;
+}
+
+.bento-bat-top-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  line-height: 1;
+}
+
+.bento-device-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--np-text);
+  opacity: 0.9;
+  transition: color 500ms ease;
+}
+
+.bento-bat-hero {
+  font-size: 17px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  color: var(--np-text);
+  line-height: 1;
+  transition: color 500ms ease;
+}
+
+.bento-bat-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: 0 0 6px;
+  transition: background-color 320ms ease;
+}
+
+.bento-bat-fallback {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--np-text);
+  line-height: 1;
+  white-space: nowrap;
+  transition: color 500ms ease;
+}
+
+.bento-bat-device-name {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.2;
+  color: var(--np-subtext);
+  transition: color 500ms ease;
+}
+
+/* Block 4: Mid-Bottom Time + 17-Bar Centered Symmetric Soundwave (~305x40) */
+.bento-wave-block {
+  min-width: 0;
+  border-radius: 10px;
+  background: var(--np-surface);
+  padding: 0 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
+  transition: background-color 500ms ease, box-shadow 260ms ease;
+}
+
+.bento-time-text {
+  flex: 0 0 auto;
+  min-width: 38px;
+  font-size: 12.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--np-text);
+  line-height: 1;
+  transition: color 500ms ease;
+}
+
+.bento-time-text:last-child {
+  text-align: right;
+}
+
+.bento-wave-bars {
+  flex: 1 1 auto;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.bento-wave-bar {
+  width: 3.5px;
+  min-height: 4px;
+  border-radius: 999px;
+  background: var(--np-accent);
+  opacity: 0.46;
+  will-change: height, opacity;
+  transition: background-color 500ms ease, opacity 100ms linear;
+}
+
+.bento-wave-bar.is-muted {
+  background: var(--np-subtext);
+  opacity: 0.28;
+}
+
+/* Block 5: Bottom-Right Independent Live Volume Capsule (122x40) */
+.bento-volume-block {
+  min-width: 0;
+  border-radius: 10px;
+  background: var(--np-surface);
+  padding: 0 11px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
+  transition: background-color 500ms ease, box-shadow 260ms ease;
+}
+
+.bento-vol-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--np-text);
+  opacity: 0.88;
+  transition: color 500ms ease, opacity 220ms ease;
+}
+
+.bento-vol-icon.is-muted {
+  opacity: 0.42;
+}
+
+.bento-vol-track {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--np-track);
+  overflow: hidden;
+}
+
+.bento-vol-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--np-accent);
+  transition: width 120ms ease, background-color 500ms ease, opacity 220ms ease;
+}
+
+.bento-vol-fill.is-muted {
+  background: var(--np-subtext);
+  opacity: 0.42;
+}
+
+.bento-vol-pct {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--np-text);
+  line-height: 1;
+  transition: color 500ms ease, opacity 220ms ease;
+}
+
+.bento-vol-pct.is-muted {
+  color: var(--np-subtext);
+  opacity: 0.62;
+}
+
+/* Block 6: Full-Width Independent Pill Progress Bar (7px height, 8px gap above) */
+.bento-progress-block {
+  flex: 0 0 7px;
+  height: 7px;
+  width: 100%;
+  margin-top: 8px;
+  border-radius: 999px;
+  background: var(--np-surface);
+  overflow: hidden;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+  transition: background-color 500ms ease, box-shadow 260ms ease;
+}
+
+.bento-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--np-accent);
+  transition: background-color 500ms ease;
+  will-change: width;
+}

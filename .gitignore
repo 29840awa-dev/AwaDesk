@@ -1,0 +1,36 @@
+# Dependencies
+frontend/node_modules/
+node_modules/
+
+# Frontend build outputs
+frontend/dist/
+frontend/.vite/
+
+# .NET build & publish outputs
+host/bin/
+host/obj/
+host/wwwroot/
+dist/
+
+# IDE & editor files
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Logs, caches & temporary files
+*.log
+*.tmp
+*.cache
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local planning & handoff notes
+HANDOFF.md
+AwaDesk_开发方案与实施蓝图.md
+

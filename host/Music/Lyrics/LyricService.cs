@@ -1,0 +1,465 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using AwaDesk.Core;
+
+namespace AwaDesk.Music.Lyrics;
+
+public sealed class LyricService
+{
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
+    private readonly ConfigStore _configStore;
+    private readonly IReadOnlyList<ILyricSource> _sources;
+    private readonly KuwoTrackMetaService _kuwoMetaService;
+    private readonly string _cacheDir;
+
+    public LyricService(
+        ConfigStore configStore,
+        IEnumerable<ILyricSource>? sources = null,
+        KuwoTrackMetaService? kuwoMetaService = null)
+    {
+        _configStore = configStore;
+        _sources = (sources ?? new ILyricSource[]
+        {
+            new NeteaseLyricSource(),
+            new KugouLyricSource(),
+            new QQMusicLyricSource()
+        }).ToList();
+        _kuwoMetaService = kuwoMetaService ?? new KuwoTrackMetaService();
+
+        _cacheDir = Path.Combine(configStore.DataDirectory, "cache", "lyrics");
+        Directory.CreateDirectory(_cacheDir);
+    }
+
+    public async Task<LyricCacheEntry> GetLyricsAsync(
+        string title,
+        string author,
+        bool forceRefresh = false,
+        CancellationToken cancellationToken = default,
+        Action<TrackEarlyMeta>? onTrackMetaReady = null,
+        int? knownDurationMs = null)
+    {
+        string cachePath = GetCachePath(title, author);
+        LyricCacheEntry? existingCache = TryReadCache(cachePath);
+
+        bool cacheValid = existingCache is not null &&
+                          existingCache.SchemaVersion == LyricCacheEntry.CurrentSchemaVersion &&
+                          existingCache.HasLyrics;
+        if (!forceRefresh && cacheValid)
+        {
+            return existingCache!;
+        }
+
+        // Phase 1: Fast Kuwo catalog ruler lookup (~150-250ms, 1.5s cap, degrades silently).
+        // When caller already provides a precise track duration (e.g. Spotify SMTC), skip Kuwo lookup
+        // and jump straight into the 3-source verbatim lyric race using knownDurationMs as ruler.
+        KuwoTrackMeta? kuwoMeta = null;
+        int? targetDurationMs;
+        if (knownDurationMs is > 30_000)
+        {
+            targetDurationMs = knownDurationMs;
+        }
+        else
+        {
+            kuwoMeta = await _kuwoMetaService.FetchTrackMetaAsync(title, author, cancellationToken);
+            targetDurationMs = kuwoMeta is { DurationMs: > 0 } ? kuwoMeta.DurationMs : knownDurationMs;
+        }
+
+        bool emittedEarlyCover = false;
+        bool emittedEarlyDuration = false;
+        if (kuwoMeta is not null && onTrackMetaReady is not null && !cancellationToken.IsCancellationRequested)
+        {
+            if (kuwoMeta.DurationMs > 0 || !string.IsNullOrWhiteSpace(kuwoMeta.CoverUrl) || !string.IsNullOrWhiteSpace(kuwoMeta.Album))
+            {
+                emittedEarlyCover = !string.IsNullOrWhiteSpace(kuwoMeta.CoverUrl);
+                emittedEarlyDuration = kuwoMeta.DurationMs > 0;
+                try
+                {
+                    onTrackMetaReady(new TrackEarlyMeta(kuwoMeta.Album, kuwoMeta.CoverUrl, kuwoMeta.DurationMs));
+                }
+                catch { }
+            }
+        }
+
+        using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        raceCts.CancelAfter(TimeSpan.FromMilliseconds(3500));
+
+        // Resolve Kuwo 500x500 HD cover in parallel with the 3 lyric sources;
+        // if Kuwo's initial search result had no cover, emit HD cover immediately as soon as it arrives.
+        var kuwoCoverTask = kuwoMeta is not null && !string.IsNullOrWhiteSpace(kuwoMeta.MusicId)
+            ? FetchHdCoverAndNotifyAsync(kuwoMeta, onTrackMetaReady, () => emittedEarlyCover, () => emittedEarlyCover = true, raceCts.Token)
+            : Task.FromResult<string?>(null);
+
+        // Phase 2: Parallel 3-source lyric race with Kuwo's targetDurationMs passed into every source
+        var pending = _sources
+            .Select(s => SafeFetchAsync(s, title, author, targetDurationMs, raceCts.Token))
+            .ToList();
+
+        var valid = new List<LyricSearchResult>();
+        bool fastReturnTriggered = false;
+        bool tightenedOnLrc = false;
+
+        while (pending.Count > 0)
+        {
+            var finished = await Task.WhenAny(pending);
+            pending.Remove(finished);
+
+            var res = await finished;
+            if (res is not null)
+            {
+                valid.Add(res);
+
+                // Opportunistically backfill cover/duration to the top card from whichever lyric source responds first
+                if (onTrackMetaReady is not null && res.Score >= 0.65 && !cancellationToken.IsCancellationRequested)
+                {
+                    bool needCover = !emittedEarlyCover && !string.IsNullOrWhiteSpace(res.CoverUrl);
+                    bool needDuration = !emittedEarlyDuration && res.DurationMs > 0;
+                    if (needCover || needDuration)
+                    {
+                        if (needCover) emittedEarlyCover = true;
+                        if (needDuration) emittedEarlyDuration = true;
+                        try
+                        {
+                            onTrackMetaReady(new TrackEarlyMeta(
+                                res.Album,
+                                needCover ? res.CoverUrl : "",
+                                needDuration ? res.DurationMs : 0));
+                        }
+                        catch { }
+                    }
+                }
+
+                bool durationAligned = targetDurationMs is null ||
+                                       res.DurationMs <= 0 ||
+                                       Math.Abs(res.DurationMs - targetDurationMs.Value) <= 5_000;
+
+                // As soon as we have a high-confidence, duration-aligned studio verbatim result,
+                // wait at most 350ms for peers then return immediately.
+                if (!fastReturnTriggered &&
+                    res.IsVerbatim &&
+                    res.Score >= 0.82 &&
+                    durationAligned &&
+                    res.Lines.Count > 0 &&
+                    !LyricParser.HasUnrequestedVersionTag(title, res.MatchedTitle) &&
+                    pending.Count > 0)
+                {
+                    fastReturnTriggered = true;
+                    raceCts.CancelAfter(TimeSpan.FromMilliseconds(350));
+                }
+                else if (!fastReturnTriggered &&
+                         !tightenedOnLrc &&
+                         res.Score >= 0.80 &&
+                         durationAligned &&
+                         res.Lines.Count >= 3 &&
+                         pending.Count > 0)
+                {
+                    // Already have a solid lyric match; cap remaining wait for slow peers to 1.2s
+                    tightenedOnLrc = true;
+                    raceCts.CancelAfter(TimeSpan.FromMilliseconds(1200));
+                }
+            }
+        }
+
+        var best = SelectBestResult(valid, title, targetDurationMs);
+
+        string? kuwoHdCover = null;
+        if (kuwoCoverTask.IsCompletedSuccessfully)
+        {
+            kuwoHdCover = kuwoCoverTask.Result;
+        }
+        else if (!kuwoCoverTask.IsCompleted && string.IsNullOrWhiteSpace(best?.CoverUrl))
+        {
+            try
+            {
+                var done = await Task.WhenAny(kuwoCoverTask, Task.Delay(250, cancellationToken));
+                if (done == kuwoCoverTask && kuwoCoverTask.IsCompletedSuccessfully)
+                {
+                    kuwoHdCover = kuwoCoverTask.Result;
+                }
+            }
+            catch { }
+        }
+
+        // Kuwo same-ID mismatch rule + empty fallback:
+        // If all 3 sources returned no lyrics, OR the chosen candidate's duration differs from Kuwo's
+        // real targetDurationMs by > 10s (e.g. 261s long-intro version vs Kuwo's 227s no-intro master),
+        // fetch Kuwo's official same-musicId LRC so lyrics stay 100% locked to Kuwo's exact audio master.
+        List<LyricLine> finalLines = best?.Lines.ToList() ?? new List<LyricLine>();
+        string finalSource = best?.Source ?? "none";
+        bool finalVerbatim = best?.IsVerbatim ?? false;
+        int durationMs = best?.DurationMs ?? 0;
+
+        bool isDurationMismatched =
+            targetDurationMs is > 30_000 &&
+            best is not null &&
+            best.DurationMs > 0 &&
+            Math.Abs(best.DurationMs - targetDurationMs.Value) > 10_000;
+
+        if (finalLines.Count == 0 || isDurationMismatched)
+        {
+            // Lazily query Kuwo metadata if Phase 1 was skipped (e.g. Spotify song where all 3 sources missed)
+            if (kuwoMeta is null && !cancellationToken.IsCancellationRequested)
+            {
+                kuwoMeta = await _kuwoMetaService.FetchTrackMetaAsync(title, author, cancellationToken);
+            }
+
+            if (kuwoMeta is not null && !string.IsNullOrWhiteSpace(kuwoMeta.MusicId))
+            {
+                var kuwoLrc = await _kuwoMetaService.FetchFallbackLrcAsync(kuwoMeta.MusicId, cancellationToken);
+                if (kuwoLrc.Count > 0)
+                {
+                    finalLines = kuwoLrc;
+                    finalSource = "kuwo";
+                    finalVerbatim = false;
+                    if (targetDurationMs is > 0)
+                    {
+                        durationMs = targetDurationMs.Value;
+                    }
+                }
+            }
+        }
+
+        // Enrich album / coverUrl / durationMs:
+        // If winning lyric source lacks cover/album (e.g. Kugou KRC or Kuwo fallback), prefer Kuwo's exact HD cover & album first,
+        // then fall back to high-confidence peer sources (prepping Stage 2 SongCard).
+        string album = string.Equals(finalSource, "kuwo", StringComparison.Ordinal)
+            ? (kuwoMeta?.Album ?? best?.Album ?? "")
+            : (best?.Album ?? "");
+        string coverUrl = best?.CoverUrl ?? "";
+
+        if (string.IsNullOrWhiteSpace(coverUrl))
+        {
+            if (!string.IsNullOrWhiteSpace(kuwoHdCover))
+                coverUrl = kuwoHdCover;
+            else if (!string.IsNullOrWhiteSpace(kuwoMeta?.CoverUrl))
+                coverUrl = kuwoMeta!.CoverUrl;
+        }
+
+        if (string.IsNullOrWhiteSpace(album) && !string.IsNullOrWhiteSpace(kuwoMeta?.Album))
+        {
+            album = kuwoMeta!.Album;
+        }
+
+        if (durationMs <= 0 && targetDurationMs is > 0)
+        {
+            durationMs = targetDurationMs.Value;
+        }
+
+        foreach (var peer in valid.OrderByDescending(v => v.Score + LyricParser.ComputeDurationAdjustment(v.DurationMs, targetDurationMs)))
+        {
+            if (peer.Score < 0.70) continue;
+            if (string.IsNullOrWhiteSpace(album) && !string.IsNullOrWhiteSpace(peer.Album))
+                album = peer.Album;
+            if (string.IsNullOrWhiteSpace(coverUrl) && !string.IsNullOrWhiteSpace(peer.CoverUrl))
+                coverUrl = peer.CoverUrl;
+            if (durationMs <= 0 && peer.DurationMs > 0)
+                durationMs = peer.DurationMs;
+        }
+
+        var entry = new LyricCacheEntry
+        {
+            Title = title,
+            Author = author,
+            Album = album,
+            CoverUrl = coverUrl,
+            DurationMs = durationMs,
+            Source = finalSource,
+            HasLyrics = finalLines.Count > 0,
+            IsVerbatim = finalVerbatim,
+            OffsetMs = existingCache?.OffsetMs ?? 0,
+            Lines = finalLines,
+            CachedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        };
+
+        // Only persist disk cache when real lyrics were found, avoiding locking transient failures as "instrumental"
+        if (!cancellationToken.IsCancellationRequested && entry.HasLyrics)
+        {
+            TryWriteCache(cachePath, entry);
+        }
+
+        return entry;
+    }
+
+    public void SaveSongOffset(string title, string author, int offsetMs)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return;
+        string cachePath = GetCachePath(title, author);
+        var entry = TryReadCache(cachePath) ?? new LyricCacheEntry
+        {
+            Title = title,
+            Author = author,
+            CachedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        };
+        entry.OffsetMs = offsetMs;
+        TryWriteCache(cachePath, entry);
+    }
+
+    public int ClearCache()
+    {
+        int removed = 0;
+        try
+        {
+            if (!Directory.Exists(_cacheDir)) return 0;
+            foreach (string file in Directory.GetFiles(_cacheDir, "*.json"))
+            {
+                try
+                {
+                    File.Delete(file);
+                    removed++;
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return removed;
+    }
+
+    private LyricSearchResult? SelectBestResult(
+        List<LyricSearchResult> candidates,
+        string queryTitle,
+        int? targetDurationMs)
+    {
+        if (candidates.Count == 0) return null;
+
+        // Fall back to consensus duration across high-confidence sources if Kuwo ruler wasn't available
+        int? referenceDurationMs = targetDurationMs;
+        if (referenceDurationMs is null or <= 30_000)
+        {
+            var durations = candidates
+                .Where(c => c.Score >= 0.72 && c.DurationMs > 30_000 && !LyricParser.HasUnrequestedVersionTag(queryTitle, c.MatchedTitle))
+                .Select(c => c.DurationMs)
+                .OrderBy(d => d)
+                .ToList();
+            if (durations.Count >= 2)
+            {
+                referenceDurationMs = durations[durations.Count / 2];
+            }
+        }
+
+        var priority = _configStore.Current.Music.LyricSourcePriority;
+        double GetPriorityBonus(string source)
+        {
+            int idx = priority.FindIndex(p => string.Equals(p, source, StringComparison.OrdinalIgnoreCase));
+            return idx >= 0 ? (priority.Count - idx) * 0.015 : 0.0;
+        }
+
+        // 1. Strongly prefer non-Live/non-DJ, duration-aligned (<= 10s diff) verbatim (YRC / KRC / QRC)
+        var strongVerbatim = candidates
+            .Where(c =>
+            {
+                if (!c.IsVerbatim || c.Lines.Count < 3 || c.Score < 0.72) return false;
+                if (LyricParser.HasUnrequestedVersionTag(queryTitle, c.MatchedTitle)) return false;
+                if (referenceDurationMs is > 30_000 && c.DurationMs > 0)
+                {
+                    if (Math.Abs(c.DurationMs - referenceDurationMs.Value) > 10_000)
+                        return false;
+                }
+                return true;
+            })
+            .OrderByDescending(c =>
+                c.Score +
+                LyricParser.ComputeDurationAdjustment(c.DurationMs, referenceDurationMs) +
+                (c.Lines.Any(l => !string.IsNullOrEmpty(l.Translation)) ? 0.04 : 0.0) +
+                GetPriorityBonus(c.Source))
+            .FirstOrDefault();
+        if (strongVerbatim is not null) return strongVerbatim;
+
+        // 2. Otherwise rank by match score + duration alignment (heavily penalizing >10s mismatch by -0.60) + real lyric presence + verbatim + translation
+        return candidates
+            .OrderByDescending(c =>
+            {
+                double durAdj = (referenceDurationMs is > 30_000 && c.DurationMs > 0 && Math.Abs(c.DurationMs - referenceDurationMs.Value) > 10_000)
+                    ? -0.60
+                    : LyricParser.ComputeDurationAdjustment(c.DurationMs, referenceDurationMs);
+                double rank = c.Score + durAdj;
+                if (c.Lines.Count >= 3) rank += 0.45;
+                else if (c.Lines.Count > 0) rank += 0.10;
+                if (c.IsVerbatim && c.Lines.Count >= 3) rank += 0.16;
+                if (c.Lines.Any(l => !string.IsNullOrEmpty(l.Translation))) rank += 0.05;
+                rank += GetPriorityBonus(c.Source);
+                return rank;
+            })
+            .FirstOrDefault();
+    }
+
+    private async Task<string?> FetchHdCoverAndNotifyAsync(
+        KuwoTrackMeta kuwoMeta,
+        Action<TrackEarlyMeta>? onTrackMetaReady,
+        Func<bool> hasEarlyCover,
+        Action markEarlyCoverEmitted,
+        CancellationToken ct)
+    {
+        string? hdUrl = await _kuwoMetaService.FetchHdCoverUrlAsync(kuwoMeta.MusicId, ct);
+        if (!string.IsNullOrWhiteSpace(hdUrl) &&
+            onTrackMetaReady is not null &&
+            !hasEarlyCover() &&
+            !ct.IsCancellationRequested)
+        {
+            markEarlyCoverEmitted();
+            try
+            {
+                onTrackMetaReady(new TrackEarlyMeta(kuwoMeta.Album, hdUrl, kuwoMeta.DurationMs));
+            }
+            catch { }
+        }
+        return hdUrl;
+    }
+
+    private static async Task<LyricSearchResult?> SafeFetchAsync(
+        ILyricSource source,
+        string title,
+        string author,
+        int? targetDurationMs,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await source.FetchAsync(title, author, targetDurationMs, ct);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private string GetCachePath(string title, string author)
+    {
+        string rawKey = $"{title.Trim().ToLowerInvariant()}|{author.Trim().ToLowerInvariant()}";
+        byte[] hash = SHA256.HashData(Utf8NoBom.GetBytes(rawKey));
+        string hex = Convert.ToHexString(hash).ToLowerInvariant();
+        return Path.Combine(_cacheDir, $"{hex}.json");
+    }
+
+    private static LyricCacheEntry? TryReadCache(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            string json = File.ReadAllText(path, Utf8NoBom);
+            return JsonSerializer.Deserialize<LyricCacheEntry>(json, ConfigStore.JsonOptions);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void TryWriteCache(string path, LyricCacheEntry entry)
+    {
+        try
+        {
+            Directory.CreateDirectory(_cacheDir);
+            string json = JsonSerializer.Serialize(entry, ConfigStore.JsonOptions);
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, json, Utf8NoBom);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch { }
+    }
+}
