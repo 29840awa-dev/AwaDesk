@@ -2,6 +2,13 @@
 
 轻量、高颜值的 Windows 桌面歌词与可扩展悬浮卡片平台，基于 **C# (.NET 10) 原生宿主 + 共享 WebView2 + React / TypeScript / Vite** 构建。
 
+## 下载与安装
+
+- **Windows 用户**：在 [Releases](https://github.com/29840awa-dev/AwaDesk/releases) 的 Assets 中选择 `AwaDesk-<版本标签>-win-x64-Setup.exe`。如果没有这个附件，说明该版本未提供安装包；`Source code` 是源码，请参考下方的[本地构建](#本地构建)。
+- **智能助手 / Agent**：请先阅读 [AGENTS.md](AGENTS.md)，其中说明如何选择和校验下载文件、理解项目结构及排查启动问题。
+
+安装包适用于 Windows 10（19041）及以上的 x64 电脑，已包含 .NET 桌面运行时，仍需 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。可用 `Get-FileHash -Algorithm SHA256` 核对同名 `.sha256` 文件中的摘要。双击安装后，从开始菜单打开 AwaDesk。
+
 ## 核心亮点
 
 - **酷我 + Spotify SMTC 双引擎与实时拖拽同步**：自动感知酷我音乐与 Spotify（Windows SMTC）播放状态、曲目信息与高精度时间轴，进度拖拽实时跟手同步。
@@ -15,6 +22,8 @@
 
 ```text
 AwaDesk/
+├── AGENTS.md                       # 下载校验、代码导航与排查指南
+├── installer/AwaDesk.iss           # Windows x64 安装包配置
 ├── host/                           # C# (.NET 10) 原生宿主（WPF + WinForms 托盘 + WebView2）
 │   ├── Assets/awadesk.ico          # 多尺寸应用与托盘图标
 │   ├── Core/                       # 应用控制器、配置持久化、全局热键、IPC 桥接
@@ -35,7 +44,7 @@ AwaDesk/
 
 - Windows 10 / 11（已安装 WebView2 Runtime）
 - [.NET 10 SDK](https://dotnet.microsoft.com/)
-- [Node.js](https://nodejs.org/) (18+)
+- [Node.js](https://nodejs.org/)（20.19+ 的 20.x，或 22.12 及以上）
 
 ### 构建命令
 
@@ -43,7 +52,7 @@ AwaDesk/
 
 ```powershell
 cd frontend
-npm install
+npm ci
 cd ..
 dotnet restore host/AwaDesk.csproj
 ```
@@ -69,6 +78,16 @@ dotnet restore host/AwaDesk.csproj
 ```text
 host\bin\Release\net10.0-windows10.0.19041.0\AwaDesk.exe
 ```
+
+### 制作 Windows x64 安装包
+
+完成上面的依赖还原后，将 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 的 `ISCC.exe` 所在目录加入 `PATH`（已测试 6.7.3），然后在仓库根目录执行：
+
+```powershell
+./build.ps1 -Installer
+```
+
+该命令完整构建前端和自包含的 Release 宿主，在 `dist/` 生成 `AwaDesk-v1.00-win-x64-Setup.exe` 与同名 `.exe.sha256` 校验文件。发布时将这两个文件一起上传至对应标签的 Release。
 
 ## 常用交互与快捷键
 
