@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -661,13 +662,89 @@ public static partial class LyricParser
         RegexOptions.IgnoreCase)]
     private static partial Regex VersionVariantRegex();
 
+    private const uint LCMAP_SIMPLIFIED_CHINESE = 0x02000000;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int LCMapStringEx(
+        string lpLocaleName,
+        uint dwMapFlags,
+        string lpSrcStr,
+        int cchSrc,
+        [Out] char[]? lpDestStr,
+        int cchDest,
+        IntPtr lpVersionInformation,
+        IntPtr lpReserved,
+        IntPtr sortHandle);
+
+    public static string ToSimplifiedChinese(string? input)
+    {
+        if (string.IsNullOrEmpty(input)) return input ?? "";
+
+        bool hasCjk = false;
+        for (int i = 0; i < input.Length; i++)
+        {
+            if (input[i] >= '\u2E80')
+            {
+                hasCjk = true;
+                break;
+            }
+        }
+        if (!hasCjk) return input;
+
+        try
+        {
+            int srcLen = input.Length;
+            int destLen = LCMapStringEx(
+                "zh-CN",
+                LCMAP_SIMPLIFIED_CHINESE,
+                input,
+                srcLen,
+                null,
+                0,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                IntPtr.Zero);
+            if (destLen <= 0) return input;
+
+            char[] buf = new char[destLen];
+            int written = LCMapStringEx(
+                "zh-CN",
+                LCMAP_SIMPLIFIED_CHINESE,
+                input,
+                srcLen,
+                buf,
+                destLen,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                IntPtr.Zero);
+            return written > 0 ? new string(buf, 0, written) : input;
+        }
+        catch
+        {
+            return input;
+        }
+    }
+
+    public static bool ContainsJapaneseKana(string? s)
+    {
+        if (string.IsNullOrEmpty(s)) return false;
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (c is >= '\u3040' and <= '\u30FF')
+                return true;
+        }
+        return false;
+    }
+
     public static bool HasUnrequestedVersionTag(string queryTitle, string candTitle)
     {
         if (string.IsNullOrWhiteSpace(candTitle)) return false;
-        var candMatches = VersionVariantRegex().Matches(candTitle);
+        string simpCand = ToSimplifiedChinese(candTitle);
+        var candMatches = VersionVariantRegex().Matches(simpCand);
         if (candMatches.Count == 0) return false;
 
-        string qLower = (queryTitle ?? "").ToLowerInvariant();
+        string qLower = ToSimplifiedChinese(queryTitle ?? "").ToLowerInvariant();
         foreach (Match m in candMatches)
         {
             string tag = m.Value.Trim().ToLowerInvariant();
@@ -700,8 +777,10 @@ public static partial class LyricParser
     private static string Normalize(string input)
     {
         if (string.IsNullOrWhiteSpace(input)) return "";
+        // Convert Traditional Chinese to Simplified before stripping brackets / punctuation
+        string s = ToSimplifiedChinese(input);
         // Strip bracketed suffixes like (Live), （正式版）, [伴奏]
-        string s = Regex.Replace(input, @"[\(\[\（【].*?[\)\]）】]", " ");
+        s = Regex.Replace(s, @"[\(\[\（【].*?[\)\]）】]", " ");
         s = s.ToLowerInvariant();
         var chars = new List<char>(s.Length);
         foreach (char c in s)

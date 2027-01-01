@@ -56,6 +56,12 @@ public sealed class LyricService
             return existingCache!;
         }
 
+        // Convert Traditional Chinese metadata (e.g. Spotify) to Simplified for catalog/lyric search
+        // while keeping Japanese songs containing Kana untouched.
+        bool hasKana = LyricParser.ContainsJapaneseKana(title) || LyricParser.ContainsJapaneseKana(author);
+        string searchTitle = hasKana ? title : LyricParser.ToSimplifiedChinese(title);
+        string searchAuthor = hasKana ? author : LyricParser.ToSimplifiedChinese(author);
+
         // Phase 1: Fast Kuwo catalog ruler lookup (~150-250ms, 1.5s cap, degrades silently).
         // When caller already provides a precise track duration (e.g. Spotify SMTC), skip Kuwo lookup
         // and jump straight into the 3-source verbatim lyric race using knownDurationMs as ruler.
@@ -67,7 +73,7 @@ public sealed class LyricService
         }
         else
         {
-            kuwoMeta = await _kuwoMetaService.FetchTrackMetaAsync(title, author, cancellationToken);
+            kuwoMeta = await _kuwoMetaService.FetchTrackMetaAsync(searchTitle, searchAuthor, cancellationToken);
             targetDurationMs = kuwoMeta is { DurationMs: > 0 } ? kuwoMeta.DurationMs : knownDurationMs;
         }
 
@@ -98,7 +104,7 @@ public sealed class LyricService
 
         // Phase 2: Parallel 3-source lyric race with Kuwo's targetDurationMs passed into every source
         var pending = _sources
-            .Select(s => SafeFetchAsync(s, title, author, targetDurationMs, raceCts.Token))
+            .Select(s => SafeFetchAsync(s, searchTitle, searchAuthor, targetDurationMs, raceCts.Token))
             .ToList();
 
         var valid = new List<LyricSearchResult>();
@@ -146,7 +152,7 @@ public sealed class LyricService
                     res.Score >= 0.82 &&
                     durationAligned &&
                     res.Lines.Count > 0 &&
-                    !LyricParser.HasUnrequestedVersionTag(title, res.MatchedTitle) &&
+                    !LyricParser.HasUnrequestedVersionTag(searchTitle, res.MatchedTitle) &&
                     pending.Count > 0)
                 {
                     fastReturnTriggered = true;
@@ -166,7 +172,7 @@ public sealed class LyricService
             }
         }
 
-        var best = SelectBestResult(valid, title, targetDurationMs);
+        var best = SelectBestResult(valid, searchTitle, targetDurationMs);
 
         string? kuwoHdCover = null;
         if (kuwoCoverTask.IsCompletedSuccessfully)
@@ -206,7 +212,7 @@ public sealed class LyricService
             // Lazily query Kuwo metadata if Phase 1 was skipped (e.g. Spotify song where all 3 sources missed)
             if (kuwoMeta is null && !cancellationToken.IsCancellationRequested)
             {
-                kuwoMeta = await _kuwoMetaService.FetchTrackMetaAsync(title, author, cancellationToken);
+                kuwoMeta = await _kuwoMetaService.FetchTrackMetaAsync(searchTitle, searchAuthor, cancellationToken);
             }
 
             if (kuwoMeta is not null && !string.IsNullOrWhiteSpace(kuwoMeta.MusicId))
@@ -430,7 +436,9 @@ public sealed class LyricService
 
     private string GetCachePath(string title, string author)
     {
-        string rawKey = $"{title.Trim().ToLowerInvariant()}|{author.Trim().ToLowerInvariant()}";
+        string normTitle = LyricParser.ToSimplifiedChinese(title.Trim()).ToLowerInvariant();
+        string normAuthor = LyricParser.ToSimplifiedChinese(author.Trim()).ToLowerInvariant();
+        string rawKey = $"{normTitle}|{normAuthor}";
         byte[] hash = SHA256.HashData(Utf8NoBom.GetBytes(rawKey));
         string hex = Convert.ToHexString(hash).ToLowerInvariant();
         return Path.Combine(_cacheDir, $"{hex}.json");
