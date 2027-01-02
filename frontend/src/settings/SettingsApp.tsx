@@ -16,6 +16,7 @@ import type {
   BluetoothBatteryPayload,
   LuminancePayload,
   LyricDocument,
+  MonitorInfo,
   PlaybackClockPayload,
   SettingsActionResult,
   SettingsSystemInfo,
@@ -40,7 +41,7 @@ const TABS: Array<{
     id: 'cards',
     label: '卡片与布局',
     pageTitle: '卡片与桌面布局',
-    pageDesc: '管理顶部 Bento 卡片与桌面歌词的显隐、锁定、穿透与精确坐标',
+    pageDesc: '切换常驻 Bento / 顶部灵动岛形态，管理桌面歌词显隐、外观与布局',
     icon: LayoutGrid,
   },
   {
@@ -115,6 +116,7 @@ export const SettingsApp: React.FC = () => {
     name: '',
   });
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [systemInfo, setSystemInfo] = useState<SettingsSystemInfo | null>(null);
   const [toast, setToast] = useState<{ ok: boolean; message: string } | null>(null);
 
@@ -134,6 +136,7 @@ export const SettingsApp: React.FC = () => {
 
   const refreshSystemData = useCallback(() => {
     ipcClient.send('audio:listDevices');
+    ipcClient.send('display:listMonitors');
     ipcClient.send('settings:getSystemInfo');
   }, []);
 
@@ -148,6 +151,7 @@ export const SettingsApp: React.FC = () => {
       ipcClient.subscribe('sensor:audio', (a) => setAudio(a)),
       ipcClient.subscribe('sensor:battery', (b) => setBattery(b)),
       ipcClient.subscribe('audio:devices', (d) => setAudioDevices(d.devices || [])),
+      ipcClient.subscribe('display:monitors', (d) => setMonitors(d.monitors || [])),
       ipcClient.subscribe('settings:systemInfo', (info) => setSystemInfo(info)),
       ipcClient.subscribe('settings:actionResult', (res: SettingsActionResult) => {
         showToast(res.message, res.ok);
@@ -222,7 +226,9 @@ export const SettingsApp: React.FC = () => {
                 className={`st-nav-item ${active ? 'is-active' : ''}`}
                 onClick={() => {
                   setActiveTab(tab.id);
-                  if (tab.id === 'system' || tab.id === 'music') {
+                  if (tab.id === 'cards') {
+                    ipcClient.send('display:listMonitors');
+                  } else if (tab.id === 'system' || tab.id === 'music') {
                     refreshSystemData();
                   }
                 }}
@@ -282,6 +288,8 @@ export const SettingsApp: React.FC = () => {
               track={track}
               audio={audio}
               battery={battery}
+              monitors={monitors}
+              onRefreshMonitors={() => ipcClient.send('display:listMonitors')}
               onUpdateConfig={handleUpdateConfig}
             />
           ) : activeTab === 'lyric' ? (

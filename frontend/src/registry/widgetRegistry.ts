@@ -1,6 +1,7 @@
 import type { ComponentType } from 'react';
 import { LyricWidget } from '../widgets/lyric/LyricWidget';
 import { SongCardWidget } from '../widgets/song-card/SongCardWidget';
+import { IslandWidget } from '../widgets/island/IslandWidget';
 
 export interface WidgetDescriptor {
   id: string;
@@ -36,6 +37,17 @@ export const WIDGET_REGISTRY: WidgetDescriptor[] = [
     participatesInTopHide: true,
     subscribedTopics: ['config:full', 'music:*', 'sensor:audio', 'sensor:battery'],
     component: SongCardWidget,
+  },
+  {
+    id: 'island',
+    title: '顶部灵动岛',
+    route: 'island',
+    defaultBounds: { x: 0, y: 0, width: 620, height: 236 },
+    defaultVisible: true,
+    defaultHoverAutoHide: false,
+    participatesInTopHide: true,
+    subscribedTopics: ['config:full', 'music:*', 'sensor:audio', 'sensor:battery', 'island:*'],
+    component: IslandWidget,
   },
 ];
 

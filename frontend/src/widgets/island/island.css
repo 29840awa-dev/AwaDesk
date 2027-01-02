@@ -1,0 +1,893 @@
+/* ==========================================================================
+   Stage 4-B: AwaDesk Dynamic Island (#/island)
+   3-Layer State Machine (L0 idle/compact, L1 toast:*, L2 expanded Plan B)
+   Dock Styles: floating (pill) & notch (flush top with concave ear wings)
+   Material Variants: matte / obsidian / apple
+   ========================================================================== */
+
+.island-viewport {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  background: transparent;
+  pointer-events: none;
+  font-family: "MiSans", "PingFang SC", "HarmonyOS Sans SC", "Segoe UI Variable Text", "Noto Sans SC", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+  transition:
+    --np-surface 500ms ease,
+    --np-accent 500ms ease,
+    --np-text 500ms ease,
+    --np-subtext 500ms ease,
+    --np-track 500ms ease,
+    --np-glow 500ms ease;
+}
+
+.island-viewport.dock-floating {
+  padding-top: 8px;
+}
+
+.island-viewport.dock-notch {
+  padding-top: 0;
+}
+
+.island-stage {
+  --island-shell-bg: rgba(14, 15, 19, 0.94);
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  pointer-events: auto;
+}
+
+.island-stage.is-expanded {
+  --island-shell-bg: rgba(16, 17, 21, 0.88);
+}
+
+.island-style-matte .island-stage {
+  --island-shell-bg: rgba(25, 24, 23, 0.96);
+}
+
+.island-style-matte .island-stage.is-expanded {
+  --island-shell-bg: rgba(27, 26, 25, 0.95);
+}
+
+.island-style-apple .island-stage {
+  --island-shell-bg: rgba(18, 20, 26, 0.82);
+}
+
+.island-style-apple .island-stage.is-expanded {
+  --island-shell-bg: color-mix(in srgb, var(--np-surface) 64%, rgba(15, 17, 23, 0.78));
+}
+
+/* Concave SVG ear wings for notch mode */
+.island-notch-wing {
+  position: absolute;
+  top: 0;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+  color: var(--island-shell-bg);
+  transition: color 320ms ease;
+  z-index: 1;
+}
+
+.island-notch-wing.is-left {
+  left: -13.5px;
+}
+
+.island-notch-wing.is-right {
+  right: -13.5px;
+  transform: scaleX(-1);
+}
+
+/* Main Morphing Capsule Shell */
+.island-shell {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--island-shell-bg);
+  background-image: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.06) 0%,
+    rgba(255, 255, 255, 0) 52%
+  );
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.44),
+    0 2px 8px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.13),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.075);
+  transition:
+    width 420ms cubic-bezier(0.22, 1.14, 0.36, 1),
+    height 420ms cubic-bezier(0.22, 1.14, 0.36, 1),
+    border-radius 380ms cubic-bezier(0.22, 1.08, 0.36, 1),
+    background-color 320ms ease,
+    box-shadow 300ms ease;
+}
+
+/* Floating Dock Radii */
+.dock-floating .island-shell.state-idle,
+.dock-floating .island-shell.state-compact {
+  border-radius: 999px;
+}
+
+.dock-floating .island-shell.state-toast {
+  border-radius: 26px;
+}
+
+.dock-floating .island-shell.state-expanded {
+  border-radius: 22px;
+}
+
+/* Notch Dock Radii (top flush) */
+.dock-notch .island-shell.state-idle,
+.dock-notch .island-shell.state-compact {
+  border-radius: 0 0 18px 18px;
+}
+
+.dock-notch .island-shell.state-toast {
+  border-radius: 0 0 22px 22px;
+}
+
+.dock-notch .island-shell.state-expanded {
+  border-radius: 0 0 24px 24px;
+}
+
+.dock-notch .island-shell {
+  background-image: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.03) 100%
+  );
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.42),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.08),
+    inset 1px 0 0 rgba(255, 255, 255, 0.06),
+    inset -1px 0 0 rgba(255, 255, 255, 0.06);
+}
+
+/* Expanded Shell Cradle */
+.island-shell.state-expanded {
+  box-shadow:
+    0 16px 38px rgba(0, 0, 0, 0.48),
+    0 4px 14px rgba(0, 0, 0, 0.3),
+    0 0 24px color-mix(in srgb, var(--np-glow) 65%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.dock-notch .island-shell.state-expanded {
+  box-shadow:
+    0 16px 38px rgba(0, 0, 0, 0.46),
+    0 0 22px color-mix(in srgb, var(--np-glow) 55%, transparent),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.1),
+    inset 1px 0 0 rgba(255, 255, 255, 0.07),
+    inset -1px 0 0 rgba(255, 255, 255, 0.07);
+}
+
+/* ==========================================================================
+   Material Style Variants on Shell (matte / obsidian / apple)
+   ========================================================================== */
+
+/* Matte */
+.island-style-matte .island-shell {
+  background-image: none;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.36);
+}
+
+.island-style-matte .island-shell.state-expanded {
+  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.42);
+}
+
+/* Apple Liquid Glass */
+.island-style-apple .island-shell {
+  background-image: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.14) 0%,
+    rgba(255, 255, 255, 0.035) 45%,
+    rgba(255, 255, 255, 0.01) 100%
+  );
+  box-shadow:
+    0 12px 30px rgba(0, 0, 0, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.06),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.15);
+}
+
+.island-style-apple.dock-notch .island-shell {
+  background-image: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.04) 55%,
+    rgba(255, 255, 255, 0.09) 100%
+  );
+  box-shadow:
+    0 12px 30px rgba(0, 0, 0, 0.38),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.16),
+    inset 1px 0 0 rgba(255, 255, 255, 0.11),
+    inset -1px 0 0 rgba(255, 255, 255, 0.11);
+}
+
+.island-style-apple .island-shell.state-expanded {
+  box-shadow:
+    0 18px 40px rgba(0, 0, 0, 0.42),
+    0 0 26px color-mix(in srgb, var(--np-glow) 60%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.07),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+
+.island-style-apple.dock-notch .island-shell.state-expanded {
+  box-shadow:
+    0 18px 40px rgba(0, 0, 0, 0.42),
+    0 0 26px color-mix(in srgb, var(--np-glow) 55%, transparent),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.16),
+    inset 1px 0 0 rgba(255, 255, 255, 0.11),
+    inset -1px 0 0 rgba(255, 255, 255, 0.11);
+}
+
+/* Alt-drag Mode Highlight (placed after variants so it always wins) */
+.island-viewport.is-alt-drag .island-shell {
+  cursor: ew-resize;
+  box-shadow:
+    0 0 0 1.8px var(--np-accent),
+    0 10px 26px rgba(0, 0, 0, 0.45);
+}
+
+.island-alt-pill {
+  margin-top: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(16, 17, 22, 0.88);
+  border: 1px solid color-mix(in srgb, var(--np-accent) 65%, transparent);
+  color: #f6efe6;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+/* ==========================================================================
+   Content Crossfade Layer
+   ========================================================================== */
+
+@keyframes islandLayerFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(-2px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.island-layer {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: islandLayerFadeIn 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ==========================================================================
+   L0-A: Idle Pill (124 x 28)
+   ========================================================================== */
+
+.island-idle-inner {
+  width: 124px;
+  height: 28px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.island-idle-dot-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@keyframes islandIdleBreath {
+  0%, 100% {
+    opacity: 0.34;
+    transform: scale(0.88);
+  }
+  50% {
+    opacity: 0.88;
+    transform: scale(1.06);
+  }
+}
+
+.island-idle-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--np-accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--np-accent) 70%, transparent);
+  animation: islandIdleBreath 3.6s ease-in-out infinite;
+}
+
+.island-idle-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  opacity: 0.36;
+}
+
+.island-idle-bar {
+  width: 2.5px;
+  border-radius: 999px;
+  background: #e4ddd3;
+}
+
+/* ==========================================================================
+   L0-B: Compact Playing Pill (216 x 34)
+   ========================================================================== */
+
+.island-compact-inner {
+  width: 216px;
+  height: 34px;
+  padding: 0 10px 0 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.island-compact-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.island-mini-cover {
+  position: relative;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(244, 240, 234, 0.72);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+
+.island-mini-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.island-compact-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: rgba(244, 240, 234, 0.92);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  letter-spacing: -0.005em;
+}
+
+.island-compact-title.is-paused {
+  opacity: 0.64;
+}
+
+/* 7-Bar Mini WASAPI FFT Spectrum (shared by compact & toast:track) */
+.island-mini-wave {
+  flex: 0 0 auto;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  gap: 2.5px;
+}
+
+.island-mini-wave-bar {
+  width: 2.5px;
+  min-height: 3px;
+  border-radius: 999px;
+  background: var(--np-accent);
+  opacity: 0.52;
+  transition: background-color 420ms ease, opacity 90ms linear;
+}
+
+.island-mini-wave-bar.is-muted {
+  background: rgba(228, 221, 211, 0.45);
+  opacity: 0.3;
+}
+
+/* ==========================================================================
+   L1: Toast Notifications (track / battery / volume)
+   ========================================================================== */
+
+.island-toast-track {
+  width: 320px;
+  height: 52px;
+  padding: 0 14px 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.island-toast-cover {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  border-radius: 9px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(244, 240, 234, 0.72);
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.32),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+
+.island-toast-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.island-toast-meta {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.island-toast-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #f4efe8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.25;
+}
+
+.island-toast-sub {
+  font-size: 11px;
+  color: rgba(244, 239, 232, 0.68);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.2;
+}
+
+/* L1: Battery / Device Toast (300 x 48) */
+.island-toast-battery {
+  width: 300px;
+  height: 48px;
+  padding: 0 15px 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.island-toast-icon-badge {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  color: #f4efe8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.island-toast-icon-badge.is-low {
+  background: rgba(222, 132, 132, 0.2);
+  color: #f39a9a;
+}
+
+.island-toast-icon-badge.is-ok {
+  background: rgba(123, 200, 156, 0.18);
+  color: #8ad8ab;
+}
+
+.island-toast-bat-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  font-size: 12.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #f4efe8;
+}
+
+/* L1: Volume Toast (280 x 44) */
+.island-toast-volume {
+  width: 280px;
+  height: 44px;
+  padding: 0 15px 0 13px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.island-toast-vol-icon {
+  flex: 0 0 auto;
+  color: #f4efe8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.island-toast-vol-icon.is-muted {
+  color: rgba(244, 239, 232, 0.48);
+}
+
+.island-toast-vol-track {
+  flex: 1 1 auto;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+}
+
+.island-toast-vol-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--np-accent);
+  transition: width 90ms ease, background-color 320ms ease;
+}
+
+.island-toast-vol-fill.is-muted {
+  background: rgba(244, 239, 232, 0.42);
+}
+
+.island-toast-vol-pct {
+  flex: 0 0 38px;
+  text-align: right;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #f4efe8;
+}
+
+.island-toast-vol-pct.is-muted {
+  color: rgba(244, 239, 232, 0.56);
+}
+
+/* ==========================================================================
+   L2: Expanded Plan B (576 x 188, fixed 554px inner width prevents text reflow)
+   ========================================================================== */
+
+.island-expanded-inner {
+  width: 554px;
+  padding: 10px 0 9px;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
+/* Reuse Bento surface styling inside Expanded Island cleanly across matte / obsidian / apple */
+.island-expanded-bento {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.island-cover-clickable {
+  cursor: pointer;
+}
+
+.island-cover-clickable:hover {
+  filter: brightness(1.06);
+}
+
+/* Interactive Volume Block enhancements */
+.island-vol-interactive {
+  padding: 0 9px 0 7px !important;
+  gap: 5px !important;
+}
+
+.island-vol-mute-btn {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--np-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 140ms ease, opacity 180ms ease;
+}
+
+.island-vol-mute-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.island-vol-mute-btn.is-muted {
+  opacity: 0.48;
+}
+
+.island-vol-hit-area {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.island-vol-hit-area .bento-vol-track {
+  height: 6px;
+  transition: height 120ms ease;
+}
+
+.island-vol-hit-area:hover .bento-vol-track,
+.island-vol-hit-area.is-dragging .bento-vol-track {
+  height: 7px;
+}
+
+.island-vol-hit-area.is-dragging .bento-vol-fill {
+  transition: none;
+}
+
+/* Lower Independent Media Control Bar (36px height) */
+.island-controls-bar {
+  margin-top: 8px;
+  height: 36px;
+  width: 100%;
+  border-radius: 10px;
+  background: var(--np-surface);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.055) 0%, rgba(255, 255, 255, 0) 58%);
+  padding: 0 8px 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  box-shadow:
+    0 3px 10px rgba(0, 0, 0, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.13),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  transition: background-color 500ms ease, box-shadow 260ms ease;
+}
+
+.island-source-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--np-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 90ms ease;
+  white-space: nowrap;
+}
+
+.island-source-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.island-source-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.island-source-btn:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.island-source-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: 0 0 6px;
+}
+
+.island-source-dot.is-spotify {
+  background: #1ed760;
+  box-shadow: 0 0 6px rgba(30, 215, 96, 0.65);
+}
+
+.island-source-dot.is-kuwo {
+  background: #f0b254;
+  box-shadow: 0 0 6px rgba(240, 178, 84, 0.55);
+}
+
+.island-source-dot.is-idle {
+  background: var(--np-subtext);
+  opacity: 0.5;
+}
+
+.island-ctrl-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.island-ctrl-btn {
+  width: 28px;
+  height: 26px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--np-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 140ms ease, transform 90ms ease, opacity 140ms ease;
+}
+
+.island-ctrl-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+}
+
+.island-ctrl-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.island-ctrl-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.island-ctrl-btn.is-primary {
+  width: 32px;
+  height: 26px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--np-accent) 24%, rgba(255, 255, 255, 0.1));
+  color: var(--np-text);
+}
+
+.island-ctrl-btn.is-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--np-accent) 36%, rgba(255, 255, 255, 0.14));
+}
+
+.island-readonly-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--np-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.island-readonly-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.island-readonly-btn:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.island-ctrl-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 72px;
+}
+
+.island-settings-btn {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--np-subtext);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 140ms ease, color 140ms ease, transform 90ms ease;
+}
+
+.island-settings-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--np-text);
+}
+
+.island-settings-btn:active {
+  transform: scale(0.93);
+}
+
+/* Expanded Bento Material Overrides for Matte & Apple */
+.island-style-matte .island-expanded-bento .bento-cover-block::after {
+  display: none;
+}
+
+.island-style-matte .island-expanded-bento .bento-info-block,
+.island-style-matte .island-expanded-bento .bento-battery-block,
+.island-style-matte .island-expanded-bento .bento-wave-block,
+.island-style-matte .island-expanded-bento .bento-volume-block,
+.island-style-matte .island-controls-bar {
+  background-image: none;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
+}
+
+.island-style-matte .island-expanded-bento .bento-progress-block {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+}
+
+.island-style-apple .island-expanded-bento .bento-cover-block,
+.island-style-apple .island-expanded-bento .bento-info-block,
+.island-style-apple .island-expanded-bento .bento-battery-block {
+  border-radius: 14px;
+}
+
+.island-style-apple .island-expanded-bento .bento-wave-block,
+.island-style-apple .island-expanded-bento .bento-volume-block,
+.island-style-apple .island-controls-bar {
+  border-radius: 13px;
+}
+
+.island-style-apple .island-expanded-bento .bento-cover-block::after {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.30),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+
+.island-style-apple .island-expanded-bento .bento-info-block,
+.island-style-apple .island-expanded-bento .bento-battery-block,
+.island-style-apple .island-expanded-bento .bento-wave-block,
+.island-style-apple .island-expanded-bento .bento-volume-block,
+.island-style-apple .island-controls-bar {
+  background-color: color-mix(in srgb, var(--np-surface) 80%, transparent);
+  background-image: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.14) 0%,
+    rgba(255, 255, 255, 0.04) 44%,
+    rgba(255, 255, 255, 0.01) 100%
+  );
+  box-shadow:
+    0 6px 18px rgba(0, 0, 0, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.25),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.05),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.13);
+}
+
+.island-style-apple .island-expanded-bento .bento-progress-block {
+  background-color: color-mix(in srgb, var(--np-surface) 78%, transparent);
+  box-shadow:
+    0 3px 10px rgba(0, 0, 0, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+}
+
+.island-style-apple .island-expanded-bento .bento-progress-fill,
+.island-style-apple .island-expanded-bento .bento-vol-fill {
+  box-shadow: 0 0 8px color-mix(in srgb, var(--np-accent) 45%, transparent);
+}

@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  AlignCenterHorizontal,
   Eye,
   EyeOff,
   Headphones,
@@ -7,137 +8,439 @@ import {
   Lock,
   Monitor,
   Music2,
+  RefreshCw,
   RotateCcw,
+  Sparkles,
   Unlock,
 } from 'lucide-react';
 import type {
   AppConfig,
   AudioSensorPayload,
   BluetoothBatteryPayload,
+  IslandConfig,
+  IslandDockStyle,
+  MonitorInfo,
+  TopCardMode,
   TrackInfo,
   WidgetInstanceConfig,
 } from '../bridge/types';
 import { ipcClient } from '../bridge/ipc';
-import { SectionCard, SegmentedControl, SettingRow, ToggleSwitch } from './components';
+import { DEFAULT_ISLAND_CONFIG } from '../widgets/island/useIslandStateMachine';
+import { SectionCard, SegmentedControl, SettingRow, SliderRow, ToggleSwitch } from './components';
 
 interface CardsTabProps {
   config: AppConfig;
   track: TrackInfo;
   audio: AudioSensorPayload;
   battery: BluetoothBatteryPayload;
+  monitors: MonitorInfo[];
+  onRefreshMonitors: () => void;
   onUpdateConfig: (mutator: (draft: AppConfig) => void, debounce?: boolean) => void;
 }
-
-const WIDGET_META: Record<
-  'song' | 'lyric',
-  { title: string; subtitle: string; altDragHint?: string }
-> = {
-  song: {
-    title: '顶部音乐与耳机 Bento 卡片',
-    subtitle: '封面取色 · 曲目信息 · 蓝牙电量 · 17 段 WASAPI 声浪 · 实时音量与进度条',
-    altDragHint: '锁定状态下也可按住 Alt 键直接拖移位置',
-  },
-  lyric: {
-    title: '桌面逐字歌词',
-    subtitle: '苹果风弹簧滚动 · 逐字卡拉 OK 扫色 · 自动景深模糊与背景亮度适配',
-  },
-};
 
 export const CardsTab: React.FC<CardsTabProps> = ({
   config,
   track,
   audio,
   battery,
+  monitors,
+  onRefreshMonitors,
   onUpdateConfig,
 }) => {
-  const renderWidgetCard = (id: 'song' | 'lyric') => {
-    const w: WidgetInstanceConfig | undefined = config.widgets[id];
+  const topCardMode: TopCardMode =
+    config.general.topCardMode === 'island' ? 'island' : 'bento';
+  const isIslandMode = topCardMode === 'island';
+  const islandCfg: IslandConfig = {
+    ...DEFAULT_ISLAND_CONFIG,
+    ...(config.island ?? {}),
+  };
+
+  const patchWidget = (
+    id: 'song' | 'lyric',
+    patch: Partial<WidgetInstanceConfig>,
+    debounce = false
+  ) => {
+    onUpdateConfig((draft) => {
+      if (draft.widgets[id]) {
+        Object.assign(draft.widgets[id], patch);
+      }
+    }, debounce);
+  };
+
+  const patchIsland = (patch: Partial<IslandConfig>, debounce = false) => {
+    onUpdateConfig((draft) => {
+      draft.island = {
+        ...DEFAULT_ISLAND_CONFIG,
+        ...(draft.island ?? {}),
+        ...patch,
+      };
+    }, debounce);
+  };
+
+  const handleNumber = (
+    id: 'song' | 'lyric',
+    field: 'x' | 'y' | 'width' | 'height',
+    raw: string
+  ) => {
+    const val = Number(raw);
+    if (!Number.isFinite(val)) return;
+    const clamped =
+      field === 'width'
+        ? Math.max(120, Math.min(3840, Math.round(val)))
+        : field === 'height'
+        ? Math.max(60, Math.min(2160, Math.round(val)))
+        : Math.max(-3840, Math.min(7680, Math.round(val)));
+    patchWidget(id, { [field]: clamped }, true);
+  };
+
+  const renderTopCardSection = () => {
+    const w = config.widgets.song;
     if (!w) return null;
-    const meta = WIDGET_META[id];
 
-    const patchWidget = (patch: Partial<WidgetInstanceConfig>, debounce = false) => {
-      onUpdateConfig((draft) => {
-        if (draft.widgets[id]) {
-          Object.assign(draft.widgets[id], patch);
-        }
-      }, debounce);
-    };
-
-    const handleNumber = (field: 'x' | 'y' | 'width' | 'height', raw: string) => {
-      const val = Number(raw);
-      if (!Number.isFinite(val)) return;
-      const clamped =
-        field === 'width'
-          ? Math.max(120, Math.min(3840, Math.round(val)))
-          : field === 'height'
-          ? Math.max(60, Math.min(2160, Math.round(val)))
-          : Math.max(-3840, Math.min(7680, Math.round(val)));
-      patchWidget({ [field]: clamped }, true);
-    };
+    const offsetRounded = Math.round(islandCfg.horizontalOffsetPx || 0);
+    const offsetHint =
+      offsetRounded === 0
+        ? '当前已顶部居中 · 按住 Alt 键可直接水平拖动（近中点自动吸附）'
+        : `当前水平偏移 ${offsetRounded > 0 ? `+${offsetRounded}` : offsetRounded} px · 按住 Alt 键可直接水平拖动`;
 
     return (
       <SectionCard
-        key={id}
-        title={meta.title}
-        subtitle={meta.subtitle}
+        title={isIslandMode ? '顶部灵动岛' : '顶部音乐与耳机 Bento 卡片'}
+        subtitle={
+          isIslandMode
+            ? '屏幕顶部胶囊 / 刘海 · 60Hz 局部热区穿透 · 自动轻通知 · 悬停弹簧展开为控制面板'
+            : '封面取色 · 曲目信息 · 蓝牙电量 · 17 段 WASAPI 声浪 · 实时音量与进度条'
+        }
+        icon={
+          isIslandMode ? (
+            <Sparkles size={16} color="#e0a458" />
+          ) : (
+            <LayoutGrid size={16} color="#e0a458" />
+          )
+        }
+        right={
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {!isIslandMode && (
+              <button
+                type="button"
+                className="st-btn st-btn-sm"
+                onClick={() => ipcClient.send('window:resetPositions', { widgetId: 'song' })}
+              >
+                <RotateCcw size={13} />
+                重置坐标
+              </button>
+            )}
+            <ToggleSwitch
+              checked={w.visible}
+              onChange={(next) => patchWidget('song', { visible: next })}
+              ariaLabel="显示顶部音乐卡片"
+            />
+          </div>
+        }
+      >
+        {/* Top Card Mode Switcher: Bento vs Dynamic Island */}
+        <SettingRow
+          title="顶部卡片形态"
+          description="常驻 Bento 保持固定位置平铺展示；顶部灵动岛常驻轻巧胶囊，悬停弹簧展开"
+        >
+          <SegmentedControl<TopCardMode>
+            value={topCardMode}
+            options={[
+              { value: 'bento', label: '常驻 Bento' },
+              { value: 'island', label: '顶部灵动岛' },
+            ]}
+            onChange={(v) =>
+              onUpdateConfig((draft) => {
+                draft.general.topCardMode = v;
+              })
+            }
+          />
+        </SettingRow>
+
+        {/* Shared Visual Material Style */}
+        <SettingRow
+          title="卡片视觉风格"
+          description="常驻 Bento 与顶部灵动岛实时共享：经典哑光 / 黑金微光 / 原生苹果液态玻璃"
+        >
+          <SegmentedControl<'matte' | 'obsidian' | 'apple'>
+            value={
+              config.general.cardStyle === 'apple'
+                ? 'apple'
+                : config.general.cardStyle === 'matte'
+                ? 'matte'
+                : 'obsidian'
+            }
+            options={[
+              { value: 'matte', label: '经典哑光' },
+              { value: 'obsidian', label: '黑金微光' },
+              { value: 'apple', label: '原生苹果' },
+            ]}
+            onChange={(v) =>
+              onUpdateConfig((draft) => {
+                draft.general.cardStyle = v;
+              })
+            }
+          />
+        </SettingRow>
+
+        {isIslandMode ? (
+          <>
+            <div className="st-divider" />
+
+            <SettingRow
+              title="贴边风格"
+              description="悬浮胶囊顶部保留 8px 呼吸间隙；贴顶刘海紧贴屏幕顶边并附内凹圆角耳翼"
+            >
+              <SegmentedControl<IslandDockStyle>
+                value={islandCfg.dockStyle === 'notch' ? 'notch' : 'floating'}
+                options={[
+                  { value: 'floating', label: '顶部悬浮胶囊' },
+                  { value: 'notch', label: '贴顶刘海' },
+                ]}
+                onChange={(v) => patchIsland({ dockStyle: v })}
+              />
+            </SettingRow>
+
+            <SettingRow title="所在显示器与水平位置" description={offsetHint}>
+              <select
+                className="st-select"
+                style={{ maxWidth: 230 }}
+                value={islandCfg.monitorDeviceName || ''}
+                onChange={(e) => patchIsland({ monitorDeviceName: e.target.value })}
+                aria-label="选择灵动岛所在显示器"
+              >
+                <option value="">自动跟随主显示器</option>
+                {monitors.map((m) => (
+                  <option key={m.deviceName} value={m.deviceName}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="st-btn st-btn-sm"
+                onClick={onRefreshMonitors}
+                title="刷新显示器列表"
+                aria-label="刷新显示器列表"
+              >
+                <RefreshCw size={12} />
+              </button>
+              <button
+                type="button"
+                className="st-btn st-btn-sm"
+                disabled={offsetRounded === 0}
+                onClick={() => ipcClient.send('island:resetOffset')}
+              >
+                <AlignCenterHorizontal size={13} />
+                恢复顶部居中
+              </button>
+            </SettingRow>
+
+            <div className="st-divider" />
+
+            <SettingRow
+              title="切歌自动弹出通知"
+              description="切换到新歌曲时弹出 2.6 秒轻通知胶囊（同曲目封面补全不重复打扰）"
+            >
+              <ToggleSwitch
+                checked={islandCfg.notifyOnTrackChange}
+                onChange={(next) => patchIsland({ notifyOnTrackChange: next })}
+              />
+            </SettingRow>
+
+            <SettingRow
+              title="音量调节自动弹出通知"
+              description="系统音量或静音状态变化时弹出 1.5 秒音量胶囊（展开态手动调音不回退）"
+            >
+              <ToggleSwitch
+                checked={islandCfg.notifyOnVolumeChange}
+                onChange={(next) => patchIsland({ notifyOnVolumeChange: next })}
+              />
+            </SettingRow>
+
+            <SettingRow
+              title="蓝牙连接与低电预警弹出"
+              description="蓝牙耳机新连接、切换音频设备或电量跌破 20% / 10% 时弹出提醒"
+            >
+              <ToggleSwitch
+                checked={islandCfg.notifyOnBluetooth}
+                onChange={(next) => patchIsland({ notifyOnBluetooth: next })}
+              />
+            </SettingRow>
+
+            <SettingRow
+              title="展开态显示媒体控制栏"
+              description="在展开态底部展示播放源徽标、切歌/暂停控制与快捷设置入口"
+            >
+              <ToggleSwitch
+                checked={islandCfg.showMediaControls}
+                onChange={(next) => patchIsland({ showMediaControls: next })}
+              />
+            </SettingRow>
+
+            <div className="st-divider" />
+
+            <SliderRow
+              title="悬停展开延时"
+              description="鼠标停留在胶囊内满该时长才展开，防止快速划过屏幕顶部误触发"
+              value={Math.max(80, Math.min(400, islandCfg.hoverDwellMs))}
+              min={80}
+              max={400}
+              step={10}
+              formatValue={(v) => `${v} ms`}
+              onChange={(v) => patchIsland({ hoverDwellMs: v }, true)}
+            />
+
+            <SliderRow
+              title="移出收起延迟"
+              description="光标移出展开态后立即恢复周边穿透，停留满该时长平滑收起"
+              value={Math.max(150, Math.min(600, islandCfg.collapseDelayMs))}
+              min={150}
+              max={600}
+              step={10}
+              formatValue={(v) => `${v} ms`}
+              onChange={(v) => patchIsland({ collapseDelayMs: v }, true)}
+            />
+          </>
+        ) : (
+          <>
+            <SettingRow
+              title="锁定位置"
+              description={
+                w.locked
+                  ? '锁定状态下也可按住 Alt 键直接拖移位置'
+                  : '当前已解锁，桌面卡片可直接拖拽移动'
+              }
+            >
+              <button
+                type="button"
+                className={`st-btn st-btn-sm ${!w.locked ? 'st-btn-primary' : ''}`}
+                onClick={() => patchWidget('song', { locked: !w.locked })}
+              >
+                {w.locked ? <Lock size={13} /> : <Unlock size={13} />}
+                {w.locked ? '已锁定（点击解锁）' : '已解锁（点击锁定）'}
+              </button>
+            </SettingRow>
+
+            <SettingRow
+              title="鼠标穿透（Click-Through）"
+              description="锁定时点击卡片区域直接穿透到底层窗口，不遮挡操作"
+            >
+              <ToggleSwitch
+                checked={w.clickThrough}
+                onChange={(next) => patchWidget('song', { clickThrough: next })}
+              />
+            </SettingRow>
+
+            <SettingRow
+              title="鼠标悬停自动隐身"
+              description="光标移入卡片范围时平滑淡出，移出后自动恢复显示"
+            >
+              <ToggleSwitch
+                checked={w.hoverAutoHide}
+                onChange={(next) => patchWidget('song', { hoverAutoHide: next })}
+              />
+            </SettingRow>
+
+            <SettingRow
+              title="跟随顶栏快捷隐藏"
+              description="按下 Ctrl+Alt+H 隐藏顶部卡片时同步隐身"
+            >
+              <ToggleSwitch
+                checked={w.hideWithTopCards}
+                onChange={(next) => patchWidget('song', { hideWithTopCards: next })}
+              />
+            </SettingRow>
+
+            <div className="st-divider" />
+
+            <div className="st-grid-4">
+              <div className="st-bound-field">
+                <span className="st-bound-label">X 坐标 (px)</span>
+                <input
+                  type="number"
+                  className="st-input st-num-input"
+                  style={{ width: '100%' }}
+                  value={Math.round(w.x)}
+                  onChange={(e) => handleNumber('song', 'x', e.target.value)}
+                />
+              </div>
+              <div className="st-bound-field">
+                <span className="st-bound-label">Y 坐标 (px)</span>
+                <input
+                  type="number"
+                  className="st-input st-num-input"
+                  style={{ width: '100%' }}
+                  value={Math.round(w.y)}
+                  onChange={(e) => handleNumber('song', 'y', e.target.value)}
+                />
+              </div>
+              <div className="st-bound-field">
+                <span className="st-bound-label">宽度 (px)</span>
+                <input
+                  type="number"
+                  className="st-input st-num-input"
+                  style={{ width: '100%' }}
+                  value={Math.round(w.width)}
+                  onChange={(e) => handleNumber('song', 'width', e.target.value)}
+                />
+              </div>
+              <div className="st-bound-field">
+                <span className="st-bound-label">高度 (px)</span>
+                <input
+                  type="number"
+                  className="st-input st-num-input"
+                  style={{ width: '100%' }}
+                  value={Math.round(w.height)}
+                  onChange={(e) => handleNumber('song', 'height', e.target.value)}
+                />
+              </div>
+            </div>
+          </>
+        )}
+      </SectionCard>
+    );
+  };
+
+  const renderLyricCardSection = () => {
+    const w = config.widgets.lyric;
+    if (!w) return null;
+
+    return (
+      <SectionCard
+        title="桌面逐字歌词"
+        subtitle="苹果风弹簧滚动 · 逐字卡拉 OK 扫色 · 自动景深模糊与背景亮度适配"
         icon={<LayoutGrid size={16} color="#e0a458" />}
         right={
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <button
               type="button"
               className="st-btn st-btn-sm"
-              onClick={() => ipcClient.send('window:resetPositions', { widgetId: id })}
+              onClick={() => ipcClient.send('window:resetPositions', { widgetId: 'lyric' })}
             >
               <RotateCcw size={13} />
               重置坐标
             </button>
             <ToggleSwitch
               checked={w.visible}
-              onChange={(next) => patchWidget({ visible: next })}
-              ariaLabel={`显示${meta.title}`}
+              onChange={(next) => patchWidget('lyric', { visible: next })}
+              ariaLabel="显示桌面逐字歌词"
             />
           </div>
         }
       >
-        {id === 'song' && (
-          <SettingRow
-            title="卡片视觉风格"
-            description="经典哑光为原始纯色质感；黑金微光带紧致微高光；原生苹果为大圆角通透玻璃质感"
-          >
-            <SegmentedControl<'matte' | 'obsidian' | 'apple'>
-              value={
-                config.general.cardStyle === 'apple'
-                  ? 'apple'
-                  : config.general.cardStyle === 'matte'
-                  ? 'matte'
-                  : 'obsidian'
-              }
-              options={[
-                { value: 'matte', label: '经典哑光' },
-                { value: 'obsidian', label: '黑金微光' },
-                { value: 'apple', label: '原生苹果' },
-              ]}
-              onChange={(v) =>
-                onUpdateConfig((draft) => {
-                  draft.general.cardStyle = v;
-                })
-              }
-            />
-          </SettingRow>
-        )}
-
         <SettingRow
           title="锁定位置"
           description={
             w.locked
-              ? meta.altDragHint ?? '已锁定防误触；解锁后可直接拖动调整位置'
+              ? '已锁定防误触；解锁后可直接拖动调整位置'
               : '当前已解锁，桌面卡片可直接拖拽移动'
           }
         >
           <button
             type="button"
             className={`st-btn st-btn-sm ${!w.locked ? 'st-btn-primary' : ''}`}
-            onClick={() => patchWidget({ locked: !w.locked })}
+            onClick={() => patchWidget('lyric', { locked: !w.locked })}
           >
             {w.locked ? <Lock size={13} /> : <Unlock size={13} />}
             {w.locked ? '已锁定（点击解锁）' : '已解锁（点击锁定）'}
@@ -150,7 +453,7 @@ export const CardsTab: React.FC<CardsTabProps> = ({
         >
           <ToggleSwitch
             checked={w.clickThrough}
-            onChange={(next) => patchWidget({ clickThrough: next })}
+            onChange={(next) => patchWidget('lyric', { clickThrough: next })}
           />
         </SettingRow>
 
@@ -160,7 +463,7 @@ export const CardsTab: React.FC<CardsTabProps> = ({
         >
           <ToggleSwitch
             checked={w.hoverAutoHide}
-            onChange={(next) => patchWidget({ hoverAutoHide: next })}
+            onChange={(next) => patchWidget('lyric', { hoverAutoHide: next })}
           />
         </SettingRow>
 
@@ -170,7 +473,7 @@ export const CardsTab: React.FC<CardsTabProps> = ({
         >
           <ToggleSwitch
             checked={w.hideWithTopCards}
-            onChange={(next) => patchWidget({ hideWithTopCards: next })}
+            onChange={(next) => patchWidget('lyric', { hideWithTopCards: next })}
           />
         </SettingRow>
 
@@ -184,7 +487,7 @@ export const CardsTab: React.FC<CardsTabProps> = ({
               className="st-input st-num-input"
               style={{ width: '100%' }}
               value={Math.round(w.x)}
-              onChange={(e) => handleNumber('x', e.target.value)}
+              onChange={(e) => handleNumber('lyric', 'x', e.target.value)}
             />
           </div>
           <div className="st-bound-field">
@@ -194,7 +497,7 @@ export const CardsTab: React.FC<CardsTabProps> = ({
               className="st-input st-num-input"
               style={{ width: '100%' }}
               value={Math.round(w.y)}
-              onChange={(e) => handleNumber('y', e.target.value)}
+              onChange={(e) => handleNumber('lyric', 'y', e.target.value)}
             />
           </div>
           <div className="st-bound-field">
@@ -204,7 +507,7 @@ export const CardsTab: React.FC<CardsTabProps> = ({
               className="st-input st-num-input"
               style={{ width: '100%' }}
               value={Math.round(w.width)}
-              onChange={(e) => handleNumber('width', e.target.value)}
+              onChange={(e) => handleNumber('lyric', 'width', e.target.value)}
             />
           </div>
           <div className="st-bound-field">
@@ -214,7 +517,7 @@ export const CardsTab: React.FC<CardsTabProps> = ({
               className="st-input st-num-input"
               style={{ width: '100%' }}
               value={Math.round(w.height)}
-              onChange={(e) => handleNumber('height', e.target.value)}
+              onChange={(e) => handleNumber('lyric', 'height', e.target.value)}
             />
           </div>
         </div>
@@ -235,7 +538,10 @@ export const CardsTab: React.FC<CardsTabProps> = ({
       <div className="st-grid-2">
         <div className="st-card" style={{ gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <div className="st-sidebar-cover" style={{ width: 48, height: 48, flex: '0 0 48px', borderRadius: 10 }}>
+            <div
+              className="st-sidebar-cover"
+              style={{ width: 48, height: 48, flex: '0 0 48px', borderRadius: 10 }}
+            >
               {track.coverUrl ? (
                 <img src={track.coverUrl} alt="" />
               ) : (
@@ -277,14 +583,26 @@ export const CardsTab: React.FC<CardsTabProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Headphones size={16} color="#e0a458" />
-              <span style={{ fontWeight: 700, fontSize: 14 }}>{audio.shortName || '系统音频设备'}</span>
+              <span style={{ fontWeight: 700, fontSize: 14 }}>
+                {audio.shortName || '系统音频设备'}
+              </span>
             </div>
             {battery.available && battery.percent >= 0 && (
               <span className="st-badge st-badge-ok">电量 {battery.percent}%</span>
             )}
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12.5, color: 'var(--st-subtext)' }}>
-            <span>当前音量：{audio.isMuted ? '已静音' : `${Math.round(audio.volume * 100)}%`}</span>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              fontSize: 12.5,
+              color: 'var(--st-subtext)',
+            }}
+          >
+            <span>
+              当前音量：{audio.isMuted ? '已静音' : `${Math.round(audio.volume * 100)}%`}
+            </span>
             <button
               type="button"
               className="st-btn st-btn-sm"
@@ -300,7 +618,7 @@ export const CardsTab: React.FC<CardsTabProps> = ({
       {/* Quick Visibility & Fullscreen Avoidance */}
       <SectionCard
         title="快捷显示与全屏避让"
-        subtitle="随时切换沉浸模式或在游戏/全屏视频时自动退避"
+        subtitle="随时切换沉浸模式或在游戏/全屏视频时自动退避（多屏独立判定）"
         icon={<Monitor size={16} color="#e0a458" />}
       >
         <SettingRow
@@ -323,7 +641,7 @@ export const CardsTab: React.FC<CardsTabProps> = ({
 
         <SettingRow
           title="全屏应用自动隐藏顶部卡片"
-          description="检测到独占全屏游戏或全屏视频时自动淡出顶部 Bento 卡片"
+          description="检测到所在屏幕运行独占全屏游戏或全屏视频时自动淡出顶部 Bento / 灵动岛"
         >
           <ToggleSwitch
             checked={config.general.autoHideOnFullscreen}
@@ -350,8 +668,8 @@ export const CardsTab: React.FC<CardsTabProps> = ({
         </SettingRow>
       </SectionCard>
 
-      {renderWidgetCard('song')}
-      {renderWidgetCard('lyric')}
+      {renderTopCardSection()}
+      {renderLyricCardSection()}
     </div>
   );
 };

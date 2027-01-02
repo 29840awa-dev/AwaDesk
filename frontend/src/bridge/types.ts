@@ -43,6 +43,9 @@ export interface MusicConfig {
   lyricSourcePriority: string[];
 }
 
+export type TopCardMode = 'bento' | 'island';
+export type IslandDockStyle = 'floating' | 'notch';
+
 export interface GeneralConfig {
   topCardsHidden: boolean;
   autoHideOnFullscreen: boolean;
@@ -50,6 +53,19 @@ export interface GeneralConfig {
   autoStart: boolean;
   pinnedAudioDeviceId: string;
   cardStyle?: 'matte' | 'obsidian' | 'apple';
+  topCardMode?: TopCardMode;
+}
+
+export interface IslandConfig {
+  dockStyle: IslandDockStyle;
+  monitorDeviceName: string;
+  horizontalOffsetPx: number;
+  hoverDwellMs: number;
+  collapseDelayMs: number;
+  notifyOnTrackChange: boolean;
+  notifyOnVolumeChange: boolean;
+  notifyOnBluetooth: boolean;
+  showMediaControls: boolean;
 }
 
 export interface AppConfig {
@@ -58,6 +74,29 @@ export interface AppConfig {
   lyric: LyricStyleConfig;
   music: MusicConfig;
   general: GeneralConfig;
+  island?: IslandConfig;
+}
+
+export interface MediaControlCapabilities {
+  canControl: boolean;
+  canPlayPause: boolean;
+  canPrevious: boolean;
+  canNext: boolean;
+  canFocusPlayer: boolean;
+  activeSource: string;
+}
+
+export interface MonitorInfo {
+  deviceName: string;
+  label: string;
+  isPrimary: boolean;
+  width: number;
+  height: number;
+}
+
+export interface IslandHoverPayload {
+  expanded: boolean;
+  forceHidden: boolean;
 }
 
 export interface TrackInfo {
@@ -157,10 +196,13 @@ export interface IpcTopicMap {
   'music:track': TrackInfo;
   'music:playback': PlaybackClockPayload;
   'music:lyrics': LyricDocument;
+  'music:capabilities': MediaControlCapabilities;
   'sensor:luminance': LuminancePayload;
   'sensor:audio': AudioSensorPayload;
   'sensor:battery': BluetoothBatteryPayload;
   'audio:devices': { pinnedDeviceId: string; devices: AudioDeviceInfo[] };
+  'display:monitors': { monitors: MonitorInfo[] };
+  'island:hover': IslandHoverPayload;
   'window:altMode': AltModePayload;
   'settings:systemInfo': SettingsSystemInfo;
   'settings:actionResult': SettingsActionResult;

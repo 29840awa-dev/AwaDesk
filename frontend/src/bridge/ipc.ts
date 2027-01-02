@@ -102,6 +102,13 @@ class AwaDeskIpcClient {
               { id: 'mock-speakers', name: '扬声器 (Realtek Audio)', shortName: 'Realtek Audio', isCurrent: false },
             ],
           });
+        } else if (type === 'display:listMonitors') {
+          this.emit('display:monitors', {
+            monitors: [
+              { deviceName: '\\\\.\\DISPLAY1', label: '显示器 1（主屏 · 2560×1440）', isPrimary: true, width: 2560, height: 1440 },
+              { deviceName: '\\\\.\\DISPLAY2', label: '显示器 2（1920×1080）', isPrimary: false, width: 1920, height: 1080 },
+            ],
+          });
         } else if (type === 'settings:getSystemInfo') {
           this.emit('settings:systemInfo', {
             dataDirectory: 'C:\\Users\\awa\\AppData\\Local\\AwaDesk',
@@ -152,7 +159,7 @@ class AwaDeskIpcClient {
   private startBrowserDevMock(): void {
     // Lightweight mock data for `npm run dev` preview outside WebView2
     this.emit('config:full', {
-      schemaVersion: 2,
+      schemaVersion: 4,
       widgets: {
         lyric: {
           visible: true,
@@ -214,7 +221,30 @@ class AwaDeskIpcClient {
         hideLyricOnFullscreen: false,
         autoStart: false,
         pinnedAudioDeviceId: '',
+        cardStyle: 'obsidian',
+        topCardMode: 'bento',
       },
+      island: {
+        dockStyle: 'floating',
+        monitorDeviceName: '',
+        horizontalOffsetPx: 0,
+        hoverDwellMs: 180,
+        collapseDelayMs: 320,
+        notifyOnTrackChange: true,
+        notifyOnVolumeChange: true,
+        notifyOnBluetooth: true,
+        showMediaControls: true,
+      },
+    });
+
+    this.emit('island:hover', { expanded: false, forceHidden: false });
+    this.emit('music:capabilities', {
+      canControl: true,
+      canPlayPause: true,
+      canPrevious: true,
+      canNext: true,
+      canFocusPlayer: true,
+      activeSource: 'spotify',
     });
 
     this.emit('sensor:luminance', { theme: 'light-text', luminance: 30, mode: 'auto' });
