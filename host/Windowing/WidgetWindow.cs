@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using AwaDesk.Core;
@@ -15,7 +16,16 @@ public sealed record HostWidgetDescriptor(
     string Title,
     string Route,
     IReadOnlyCollection<string> SubscribedTopics,
-    bool AllowAltDrag = false);
+    bool AllowAltDrag = false,
+    bool IsDynamicIsland = false);
+
+public readonly record struct IslandHitbox(
+    double X,
+    double Y,
+    double Width,
+    double Height,
+    double ViewportWidth,
+    double ViewportHeight);
 
 /// <summary>
 /// Native Win32 borderless transparent host window (WinForms Form + DwmExtendFrameIntoClientArea(-1)
@@ -38,8 +48,13 @@ public sealed class WidgetWindow : Form, IIpcTarget
     private bool _hoverHidden;
     private bool _forceHidden;
     private bool _altInteractive;
+    private bool _islandAllowMouseInput;
     private bool _locked;
     private bool _isDragging;
+    private int _dragPinnedTop;
+    private int _dragPinnedHeight;
+    private readonly object _hitboxLock = new();
+    private IslandHitbox _islandHitbox = new(180, 0, 260, 56, 620, 236);
     private IntPtr _hwnd;
     private volatile bool _webViewReady;
     private double _currentAlpha = 1.0;
@@ -48,6 +63,7 @@ public sealed class WidgetWindow : Form, IIpcTarget
     public string WidgetId { get; }
     public IReadOnlyCollection<string> SubscribedTopics { get; }
     public bool AllowAltDrag { get; }
+    public bool IsDynamicIsland { get; }
     public bool IsWebViewReady => _webViewReady;
     public IntPtr Hwnd => _hwnd;
     public bool IsDragging => _isDragging;
@@ -68,7 +84,9 @@ public sealed class WidgetWindow : Form, IIpcTarget
                           NativeMethods.WS_EX_TOOLWINDOW |
                           NativeMethods.WS_EX_NOACTIVATE |
                           NativeMethods.WS_EX_TOPMOST;
-            if ((_clickThrough && _locked) || _hoverHidden || _forceHidden)
+            if (IsDynamicIsland
+                ? (!_islandAllowMouseInput || _forceHidden)
+                : ((_clickThrough && _locked) || _hoverHidden || _forceHidden))
             {
                 cp.ExStyle |= NativeMethods.WS_EX_TRANSPARENT;
             }
@@ -86,6 +104,7 @@ public sealed class WidgetWindow : Form, IIpcTarget
         WidgetId = descriptor.Id;
         SubscribedTopics = descriptor.SubscribedTopics;
         AllowAltDrag = descriptor.AllowAltDrag;
+        IsDynamicIsland = descriptor.IsDynamicIsland;
         _ipc = ipc;
         _wwwrootPath = wwwrootPath;
         _cacheRootPath = cacheRootPath;
@@ -93,8 +112,8 @@ public sealed class WidgetWindow : Form, IIpcTarget
 
         _locked = config.Locked;
         _clickThrough = config.ClickThrough;
-        HoverAutoHide = config.HoverAutoHide;
-        HideWithTopCards = config.HideWithTopCards;
+        HoverAutoHide = !IsDynamicIsland && config.HoverAutoHide;
+        HideWithTopCards = IsDynamicIsland || config.HideWithTopCards;
 
         Text = $"AwaDesk - {descriptor.Title}";
         FormBorderStyle = FormBorderStyle.None;
@@ -142,6 +161,30 @@ public sealed class WidgetWindow : Form, IIpcTarget
     {
         // Fill with 0x00000000 so DWM glass stays completely transparent around/before WebView2 paints
         e.Graphics.Clear(Color.Black);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (IsDynamicIsland)
+        {
+            if (m.Msg == NativeMethods.WM_MOUSEACTIVATE && !_isDragging)
+            {
+                m.Result = (IntPtr)NativeMethods.MA_NOACTIVATE;
+                return;
+            }
+
+            if (m.Msg == NativeMethods.WM_MOVING && _isDragging && m.LParam != IntPtr.Zero)
+            {
+                var rect = Marshal.PtrToStructure<NativeMethods.RECT>(m.LParam);
+                rect.Top = _dragPinnedTop;
+                rect.Bottom = _dragPinnedTop + _dragPinnedHeight;
+                Marshal.StructureToPtr(rect, m.LParam, fDeleteOld: false);
+                m.Result = (IntPtr)1;
+                return;
+            }
+        }
+
+        base.WndProc(ref m);
     }
 
     public async Task InitializeWebViewAsync(CoreWebView2Environment sharedEnvironment)
@@ -213,9 +256,50 @@ public sealed class WidgetWindow : Form, IIpcTarget
 
         _locked = cfg.Locked;
         _clickThrough = cfg.ClickThrough;
-        HoverAutoHide = cfg.HoverAutoHide;
-        HideWithTopCards = cfg.HideWithTopCards;
+        HoverAutoHide = !IsDynamicIsland && cfg.HoverAutoHide;
+        HideWithTopCards = IsDynamicIsland || cfg.HideWithTopCards;
         ApplyWindowStyles();
+    }
+
+    public void ApplyBounds(Rectangle bounds)
+    {
+        if (_isDragging) return;
+        int w = Math.Max(60, bounds.Width);
+        int h = Math.Max(40, bounds.Height);
+        if (Left != bounds.Left || Top != bounds.Top || Width != w || Height != h)
+        {
+            Bounds = new Rectangle(bounds.Left, bounds.Top, w, h);
+        }
+    }
+
+    public void SetIslandHitbox(IslandHitbox hitbox)
+    {
+        if (!double.IsFinite(hitbox.X) ||
+            !double.IsFinite(hitbox.Y) ||
+            !double.IsFinite(hitbox.Width) ||
+            !double.IsFinite(hitbox.Height) ||
+            !double.IsFinite(hitbox.ViewportWidth) ||
+            !double.IsFinite(hitbox.ViewportHeight) ||
+            hitbox.Width <= 0 ||
+            hitbox.Height <= 0 ||
+            hitbox.ViewportWidth <= 0 ||
+            hitbox.ViewportHeight <= 0)
+        {
+            return;
+        }
+
+        lock (_hitboxLock)
+        {
+            _islandHitbox = hitbox;
+        }
+    }
+
+    public IslandHitbox GetIslandHitbox()
+    {
+        lock (_hitboxLock)
+        {
+            return _islandHitbox;
+        }
     }
 
     public void SetInteractionState(bool hoverHidden, bool forceHidden, bool altInteractive)
@@ -226,6 +310,28 @@ public sealed class WidgetWindow : Form, IIpcTarget
         _forceHidden = forceHidden;
         _altInteractive = altInteractive;
         if (changed)
+        {
+            ApplyWindowStyles();
+            if (altChanged)
+            {
+                _ipc.SendTo(WidgetId, "window:altMode", new { active = altInteractive });
+            }
+        }
+    }
+
+    public void SetIslandInteractionState(bool allowMouseInput, bool forceHidden, bool altInteractive)
+    {
+        bool prevEffectiveClickThrough = ComputeEffectiveClickThrough();
+        bool altChanged = altInteractive != _altInteractive;
+        bool forceHiddenChanged = forceHidden != _forceHidden;
+
+        _islandAllowMouseInput = allowMouseInput;
+        _hoverHidden = false;
+        _forceHidden = forceHidden;
+        _altInteractive = altInteractive;
+
+        bool nextEffectiveClickThrough = ComputeEffectiveClickThrough();
+        if (nextEffectiveClickThrough != prevEffectiveClickThrough || altChanged || forceHiddenChanged)
         {
             ApplyWindowStyles();
             if (altChanged)
@@ -280,8 +386,14 @@ public sealed class WidgetWindow : Form, IIpcTarget
         try
         {
             _isDragging = true;
+            _dragPinnedTop = Top;
+            _dragPinnedHeight = Height;
             NativeMethods.ReleaseCapture();
             NativeMethods.SendMessage(_hwnd, NativeMethods.WM_NCLBUTTONDOWN, new IntPtr(NativeMethods.HTCAPTION), IntPtr.Zero);
+            if (IsDynamicIsland && Top != _dragPinnedTop)
+            {
+                Top = _dragPinnedTop;
+            }
             BoundsMoved?.Invoke(WidgetId, Left, Top);
         }
         catch { }
@@ -326,13 +438,24 @@ public sealed class WidgetWindow : Form, IIpcTarget
         catch { }
     }
 
+    private bool ComputeEffectiveClickThrough()
+    {
+        if (IsDynamicIsland)
+        {
+            bool allowMouse = _islandAllowMouseInput || (AllowAltDrag && _altInteractive) || _isDragging;
+            return !allowMouse || _forceHidden;
+        }
+
+        // If unlocked or Alt-interactive (for Alt-drag enabled cards), temporarily allow mouse input unless hidden.
+        bool allowNormalMouse = !_locked || (AllowAltDrag && _altInteractive) || _isDragging;
+        return (_clickThrough && !allowNormalMouse) || _hoverHidden || _forceHidden;
+    }
+
     public void ApplyWindowStyles()
     {
         if (_hwnd == IntPtr.Zero || IsDisposed) return;
 
-        // If unlocked or Alt-interactive (for Alt-drag enabled cards), temporarily allow mouse input unless hidden.
-        bool allowMouse = !_locked || (AllowAltDrag && _altInteractive) || _isDragging;
-        bool effectiveClickThrough = (_clickThrough && !allowMouse) || _hoverHidden || _forceHidden;
+        bool effectiveClickThrough = ComputeEffectiveClickThrough();
 
         int ex = NativeMethods.GetWindowLong(_hwnd, NativeMethods.GWL_EXSTYLE);
         ex |= NativeMethods.WS_EX_LAYERED | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE;

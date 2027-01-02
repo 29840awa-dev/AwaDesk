@@ -63,17 +63,32 @@ public sealed class GeneralConfig
     public bool AutoStart { get; set; } = false;
     public string PinnedAudioDeviceId { get; set; } = "";
     public string CardStyle { get; set; } = "obsidian"; // matte, obsidian, apple
+    public string TopCardMode { get; set; } = "bento";  // bento, island
+}
+
+public sealed class IslandConfig
+{
+    public string DockStyle { get; set; } = "floating"; // floating, notch
+    public string MonitorDeviceName { get; set; } = ""; // empty = primary screen
+    public double HorizontalOffsetPx { get; set; } = 0;
+    public int HoverDwellMs { get; set; } = 180;
+    public int CollapseDelayMs { get; set; } = 320;
+    public bool NotifyOnTrackChange { get; set; } = true;
+    public bool NotifyOnVolumeChange { get; set; } = true;
+    public bool NotifyOnBluetooth { get; set; } = true;
+    public bool ShowMediaControls { get; set; } = true;
 }
 
 public sealed class AppConfig
 {
-    public const int CurrentSchemaVersion = 3;
+    public const int CurrentSchemaVersion = 4;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public Dictionary<string, WidgetInstanceConfig> Widgets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public LyricStyleConfig Lyric { get; set; } = new();
     public MusicConfig Music { get; set; } = new();
     public GeneralConfig General { get; set; } = new();
+    public IslandConfig Island { get; set; } = new();
 
     public static AppConfig CreateDefault()
     {
@@ -88,6 +103,7 @@ public sealed class AppConfig
         Lyric ??= new LyricStyleConfig();
         Music ??= new MusicConfig();
         General ??= new GeneralConfig();
+        Island ??= new IslandConfig();
 
         string? normalizedCardStyle = General.CardStyle?.Trim();
         General.CardStyle = normalizedCardStyle?.ToLowerInvariant() switch
@@ -97,6 +113,21 @@ public sealed class AppConfig
             "obsidian" => "obsidian",
             _ => "obsidian"
         };
+
+        General.TopCardMode = string.Equals(General.TopCardMode?.Trim(), "island", StringComparison.OrdinalIgnoreCase)
+            ? "island"
+            : "bento";
+
+        Island.DockStyle = string.Equals(Island.DockStyle?.Trim(), "notch", StringComparison.OrdinalIgnoreCase)
+            ? "notch"
+            : "floating";
+        Island.MonitorDeviceName = Island.MonitorDeviceName?.Trim() ?? "";
+        if (!double.IsFinite(Island.HorizontalOffsetPx))
+        {
+            Island.HorizontalOffsetPx = 0;
+        }
+        Island.HoverDwellMs = Math.Clamp(Island.HoverDwellMs, 80, 600);
+        Island.CollapseDelayMs = Math.Clamp(Island.CollapseDelayMs, 120, 1000);
 
         if (!Widgets.ContainsKey("lyric"))
         {
@@ -366,6 +397,21 @@ public sealed class ConfigStore
             {
                 cfg.Music.LyricSourcePriority.Add("lrclib");
             }
+            cfg.SchemaVersion = 3;
+            changed = true;
+        }
+
+        // One-time migration: SchemaVersion 3 -> 4
+        // Adds General.TopCardMode (defaulting to "bento" for zero regression) and IslandConfig,
+        // without touching any existing user Widgets["song"] / Widgets["lyric"] coordinates or styles.
+        if (cfg.SchemaVersion < 4)
+        {
+            cfg.General ??= new GeneralConfig();
+            if (string.IsNullOrWhiteSpace(cfg.General.TopCardMode))
+            {
+                cfg.General.TopCardMode = "bento";
+            }
+            cfg.Island ??= new IslandConfig();
             cfg.SchemaVersion = AppConfig.CurrentSchemaVersion;
             changed = true;
         }

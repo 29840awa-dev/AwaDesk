@@ -322,10 +322,20 @@ internal static class NativeMethods
     public const uint SWP_FRAMECHANGED = 0x0020;
     public const uint SWP_NOOWNERZORDER = 0x0200;
 
+    public const int WM_MOUSEACTIVATE = 0x0021;
+    public const int MA_NOACTIVATE = 3;
+    public const int WM_MOVING = 0x0216;
     public const int WM_HOTKEY = 0x0312;
+    public const int WM_APPCOMMAND = 0x0319;
+    public const int APPCOMMAND_MEDIA_NEXTTRACK = 11;
+    public const int APPCOMMAND_MEDIA_PREVIOUSTRACK = 12;
+    public const int APPCOMMAND_MEDIA_PLAY_PAUSE = 14;
     public const int WM_NCLBUTTONDOWN = 0x00A1;
     public const int HTCAPTION = 2;
+    public const int VK_LBUTTON = 0x01;
+    public const int VK_RBUTTON = 0x02;
     public const int VK_MENU = 0x12; // Alt key
+    public const int SW_RESTORE = 9;
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;
     public const uint MOD_SHIFT = 0x0004;
@@ -459,6 +469,21 @@ internal static class NativeMethods
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForSystem();
+
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(IntPtr hwnd);
 
     [DllImport("gdi32.dll")]
     public static extern uint GetPixel(IntPtr hdc, int nXPos, int nYPos);

@@ -44,6 +44,8 @@ public sealed class MusicCoordinator : IDisposable
     private int _loadedLyricsDurationMs;
     private bool _durationRefetchAttempted;
     private LyricDocument _currentLyrics = new(false, false, "none", Array.Empty<LyricLine>(), "纯音乐，请欣赏");
+    private MediaControlCapabilities _currentCapabilities = new(false, false, false, false, false, "");
+    private volatile IMediaControlProvider? _activeControlProvider;
 
     private CancellationTokenSource? _fetchCts;
     private Thread? _pollThread;
@@ -82,6 +84,7 @@ public sealed class MusicCoordinator : IDisposable
         // Publish clean initial sticky states immediately
         PublishTrackLocked();
         PublishLyricsLocked();
+        PublishCapabilitiesLocked();
         PublishPlaybackClock();
 
         _pollThread = new Thread(PollLoop)
@@ -199,41 +202,96 @@ public sealed class MusicCoordinator : IDisposable
         TriggerLyricFetch(trackKey, title, author, forceRefresh: true, knownDurationMs: knownDurationMs);
     }
 
+    public Task<bool> ExecuteMediaControlAsync(MediaControlAction action)
+    {
+        var ctrl = _activeControlProvider;
+        if (_disposed || ctrl is null)
+        {
+            return Task.FromResult(false);
+        }
+        return ctrl.ExecuteControlAsync(action);
+    }
+
+    public bool TryFocusPlayerWindow()
+    {
+        var ctrl = _activeControlProvider;
+        if (_disposed || ctrl is null)
+        {
+            return false;
+        }
+        return ctrl.TryFocusPlayerWindow();
+    }
+
     private void PollLoop()
     {
         using var provider = _providerFactory();
+        var controlProvider = provider as IMediaControlProvider;
+        _activeControlProvider = controlProvider;
         long lastClockBroadcastTick = 0;
 
-        while (_running && !_disposed)
+        try
         {
-            try
+            while (_running && !_disposed)
             {
-                bool immediateBroadcast = false;
-                if (provider.TryPoll(out var snapshot))
+                try
                 {
-                    immediateBroadcast = ProcessSnapshot(snapshot);
-                }
+                    bool immediateBroadcast = false;
+                    bool trackOrSourceChanged = false;
+                    if (provider.TryPoll(out var snapshot))
+                    {
+                        immediateBroadcast = ProcessSnapshot(snapshot, out trackOrSourceChanged);
+                    }
 
-                long now = Environment.TickCount64;
-                if (immediateBroadcast)
-                {
-                    lastClockBroadcastTick = now;
+                    SyncCapabilities(controlProvider, forcePublish: trackOrSourceChanged);
+
+                    long now = Environment.TickCount64;
+                    if (immediateBroadcast)
+                    {
+                        lastClockBroadcastTick = now;
+                    }
+                    else if (now - lastClockBroadcastTick >= ClockBroadcastIntervalMs)
+                    {
+                        lastClockBroadcastTick = now;
+                        PublishPlaybackClock();
+                    }
                 }
-                else if (now - lastClockBroadcastTick >= ClockBroadcastIntervalMs)
-                {
-                    lastClockBroadcastTick = now;
-                    PublishPlaybackClock();
-                }
+                catch { }
+
+                Thread.Sleep(PollIntervalMs);
             }
-            catch { }
-
-            Thread.Sleep(PollIntervalMs);
+        }
+        finally
+        {
+            _activeControlProvider = null;
         }
     }
 
-    private bool ProcessSnapshot(PlaybackSnapshot snap)
+    private void SyncCapabilities(IMediaControlProvider? controlProvider, bool forcePublish)
+    {
+        var next = controlProvider is not null
+            ? controlProvider.GetCapabilities()
+            : new MediaControlCapabilities(false, false, false, false, false, "");
+
+        bool shouldPublish = false;
+        lock (_stateLock)
+        {
+            if (forcePublish || !Equals(next, _currentCapabilities))
+            {
+                _currentCapabilities = next;
+                shouldPublish = true;
+            }
+        }
+
+        if (shouldPublish)
+        {
+            _ipc.Publish("music:capabilities", next, sticky: true);
+        }
+    }
+
+    private bool ProcessSnapshot(PlaybackSnapshot snap, out bool trackOrSourceChanged)
     {
         bool trackChanged = false;
+        bool sourceChanged = false;
         bool trackMetaUpdated = false;
         bool pauseChanged = false;
         bool positionSynced = false;
@@ -314,6 +372,7 @@ public sealed class MusicCoordinator : IDisposable
                     if (!string.Equals(_currentSource, snapSource, StringComparison.Ordinal))
                     {
                         _currentSource = snapSource;
+                        sourceChanged = true;
                         trackMetaUpdated = true;
                     }
 
@@ -469,6 +528,7 @@ public sealed class MusicCoordinator : IDisposable
             TriggerLyricFetch(fetchKey, fetchTitle, fetchAuthor, forceRefresh: false, knownDurationMs: fetchKnownDurationMs);
         }
 
+        trackOrSourceChanged = trackChanged || sourceChanged;
         return trackChanged || pauseChanged || positionSynced;
     }
 
@@ -664,6 +724,11 @@ public sealed class MusicCoordinator : IDisposable
     private void PublishLyricsLocked()
     {
         _ipc.Publish("music:lyrics", _currentLyrics, sticky: true);
+    }
+
+    private void PublishCapabilitiesLocked()
+    {
+        _ipc.Publish("music:capabilities", _currentCapabilities, sticky: true);
     }
 
     private void PublishPlaybackClock()

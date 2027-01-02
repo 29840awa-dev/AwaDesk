@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 using AwaDesk.Windowing;
 
 namespace AwaDesk.Music;
@@ -14,7 +15,7 @@ namespace AwaDesk.Music;
 /// - Detects live playing / paused state via CoreAudio per-session IAudioMeterInformation on KwService.exe (fallback kwmusic.exe).
 /// - Debounces brief silence (~1.2s) to avoid false pause triggers during track switches or quiet passages.
 /// </summary>
-public sealed class KuwoMusicProvider : IMusicProvider
+public sealed class KuwoMusicProvider : IMusicProvider, IMediaControlProvider
 {
     private const int eRender = 0;
     private const int eConsole = 0;
@@ -747,6 +748,55 @@ public sealed class KuwoMusicProvider : IMusicProvider
         }
 
         return !string.IsNullOrWhiteSpace(title);
+    }
+
+    public MediaControlCapabilities GetCapabilities()
+    {
+        if (_disposed)
+        {
+            return new MediaControlCapabilities(false, false, false, false, false, Id);
+        }
+
+        IntPtr hwnd = _cachedHwnd;
+        bool hasWindow = hwnd != IntPtr.Zero && NativeMethods.IsWindow(hwnd);
+        // Live test on Kuwo Music 9.3.9.0 confirmed targeted PostMessage(WM_APPCOMMAND) is ignored.
+        // Strictly refuse global SendInput VK_MEDIA_* fallback; report read-only + focus-window capability.
+        return new MediaControlCapabilities(
+            CanControl: false,
+            CanPlayPause: false,
+            CanPrevious: false,
+            CanNext: false,
+            CanFocusPlayer: hasWindow,
+            ActiveSource: Id);
+    }
+
+    public Task<bool> ExecuteControlAsync(MediaControlAction action)
+    {
+        return Task.FromResult(false);
+    }
+
+    public bool TryFocusPlayerWindow()
+    {
+        if (_disposed) return false;
+        IntPtr hwnd = _cachedHwnd;
+        if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (NativeMethods.IsIconic(hwnd) || !NativeMethods.IsWindowVisible(hwnd))
+            {
+                NativeMethods.ShowWindow(hwnd, NativeMethods.SW_RESTORE);
+            }
+            NativeMethods.SetForegroundWindow(hwnd);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public void Dispose()

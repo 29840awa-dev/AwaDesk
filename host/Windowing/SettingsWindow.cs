@@ -28,6 +28,7 @@ public sealed class SettingsWindow : Form, IIpcTarget
         "sensor:audio",
         "sensor:battery",
         "audio:devices",
+        "display:*",
         "settings:*"
     };
 

@@ -62,6 +62,14 @@ public sealed class AppController : IDisposable
             SubscribedTopics: new[] { "config:full", "music:*", "sensor:audio", "sensor:battery" },
             AllowAltDrag: true));
 
+        _windowManager.RegisterWidget(new HostWidgetDescriptor(
+            Id: "island",
+            Title: "顶部灵动岛",
+            Route: "island",
+            SubscribedTopics: new[] { "config:full", "music:*", "sensor:audio", "sensor:battery", "island:*" },
+            AllowAltDrag: true,
+            IsDynamicIsland: true));
+
         ApplyCliOverrides(args);
 
         _sensorBus = new SensorBus(_ipc);
@@ -205,6 +213,7 @@ public sealed class AppController : IDisposable
 
         _audioSensor.DeviceOrVolumeChanged += () =>
         {
+            _sensorBus.TriggerImmediate(_audioSensor.Topic);
             _sensorBus.TriggerImmediate(_batterySensor.Topic);
             _dispatcher.BeginInvoke(UpdateTrayTooltip);
         };
@@ -395,6 +404,7 @@ public sealed class AppController : IDisposable
                 c.Lyric = def.Lyric;
                 c.Music = def.Music;
                 c.General = def.General;
+                c.Island = def.Island;
             });
             SendSettingsSystemInfo(widgetId);
             _ipc.SendTo(widgetId, "settings:actionResult", new
@@ -467,6 +477,90 @@ public sealed class AppController : IDisposable
             {
                 cfg.General.PinnedAudioDeviceId = deviceId.Trim();
             });
+        });
+
+        _ipc.RegisterCommand("island:hitbox", (_, payload) =>
+        {
+            if (payload.ValueKind != JsonValueKind.Object) return;
+            if (payload.TryGetProperty("x", out var xEl) && xEl.TryGetDouble(out double x) &&
+                payload.TryGetProperty("y", out var yEl) && yEl.TryGetDouble(out double y) &&
+                payload.TryGetProperty("width", out var wEl) && wEl.TryGetDouble(out double w) &&
+                payload.TryGetProperty("height", out var hEl) && hEl.TryGetDouble(out double h) &&
+                payload.TryGetProperty("viewportWidth", out var vwEl) && vwEl.TryGetDouble(out double vw) &&
+                payload.TryGetProperty("viewportHeight", out var vhEl) && vhEl.TryGetDouble(out double vh))
+            {
+                _windowManager.UpdateIslandHitbox(new IslandHitbox(x, y, w, h, vw, vh));
+            }
+        });
+
+        _ipc.RegisterCommand("island:pointerCapture", (_, payload) =>
+        {
+            if (payload.ValueKind == JsonValueKind.Object &&
+                payload.TryGetProperty("active", out var activeEl) &&
+                activeEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                _windowManager.SetIslandPointerCapture(activeEl.GetBoolean());
+            }
+        });
+
+        _ipc.RegisterCommand("island:resetOffset", (_, _) =>
+        {
+            _configStore.Update(c => c.Island.HorizontalOffsetPx = 0);
+        });
+
+        _ipc.RegisterCommand("media:control", (_widgetId, payload) =>
+        {
+            if (payload.ValueKind != JsonValueKind.Object ||
+                !payload.TryGetProperty("action", out var actEl) ||
+                actEl.ValueKind != JsonValueKind.String)
+            {
+                return;
+            }
+
+            MediaControlAction? action = (actEl.GetString() ?? "").Trim().ToLowerInvariant() switch
+            {
+                "toggleplaypause" => MediaControlAction.TogglePlayPause,
+                "previous" => MediaControlAction.Previous,
+                "next" => MediaControlAction.Next,
+                _ => null
+            };
+
+            if (action.HasValue)
+            {
+                MediaControlAction captured = action.Value;
+                _ = Task.Run(async () =>
+                {
+                    try { await _musicCoordinator.ExecuteMediaControlAsync(captured).ConfigureAwait(false); }
+                    catch { }
+                });
+            }
+        });
+
+        _ipc.RegisterCommand("media:focusPlayer", (_, _) =>
+        {
+            _dispatcher.BeginInvoke(() => _musicCoordinator.TryFocusPlayerWindow());
+        });
+
+        _ipc.RegisterCommand("audio:setVolume", (_, payload) =>
+        {
+            if (payload.ValueKind == JsonValueKind.Object &&
+                payload.TryGetProperty("volume", out var volEl) &&
+                volEl.TryGetDouble(out double volume) &&
+                double.IsFinite(volume))
+            {
+                _audioSensor.SetVolumeScalar((float)Math.Clamp(volume, 0.0, 1.0));
+            }
+        });
+
+        _ipc.RegisterCommand("audio:toggleMute", (_, _) =>
+        {
+            _audioSensor.ToggleMute();
+        });
+
+        _ipc.RegisterCommand("display:listMonitors", (widgetId, _) =>
+        {
+            var monitors = _windowManager.GetMonitorInfos();
+            _ipc.SendTo(widgetId, "display:monitors", new { monitors });
         });
     }
 
@@ -630,6 +724,18 @@ public sealed class AppController : IDisposable
         openSettingsItem.Click += (_, _) => _dispatcher.BeginInvoke(async () => await _windowManager.OpenSettingsWindowAsync(_trayIcon.Icon));
         menu.Items.Add(openSettingsItem);
         menu.Items.Add(new Wf.ToolStripSeparator());
+
+        // Top card mode switcher: Bento vs Dynamic Island
+        bool isIslandMode = string.Equals(cfg.General.TopCardMode, "island", StringComparison.OrdinalIgnoreCase);
+        var topModeMenu = new Wf.ToolStripMenuItem($"顶部卡片形态（{(isIslandMode ? "顶部灵动岛" : "常驻 Bento")}）");
+        var bentoModeItem = new Wf.ToolStripMenuItem("常驻 Bento") { Checked = !isIslandMode };
+        bentoModeItem.Click += (_, _) => _configStore.Update(c => c.General.TopCardMode = "bento");
+        topModeMenu.DropDownItems.Add(bentoModeItem);
+
+        var islandModeItem = new Wf.ToolStripMenuItem("顶部灵动岛") { Checked = isIslandMode };
+        islandModeItem.Click += (_, _) => _configStore.Update(c => c.General.TopCardMode = "island");
+        topModeMenu.DropDownItems.Add(islandModeItem);
+        menu.Items.Add(topModeMenu);
 
         // Individual card toggles
         var songCfg = cfg.Widgets["song"];

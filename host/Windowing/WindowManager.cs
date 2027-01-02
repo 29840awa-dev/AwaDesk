@@ -8,11 +8,25 @@ using System.Threading.Tasks;
 using System.Windows.Threading;
 using AwaDesk.Core;
 using Microsoft.Web.WebView2.Core;
+using Microsoft.Win32;
+using Wf = System.Windows.Forms;
 
 namespace AwaDesk.Windowing;
 
+public sealed record MonitorDisplayInfo(
+    string DeviceName,
+    string Label,
+    bool IsPrimary,
+    int Width,
+    int Height);
+
 public sealed class WindowManager : IDisposable
 {
+    private const double IslandLogicalWidth = 620.0;
+    private const double IslandLogicalHeight = 236.0;
+    private const double IslandCenterSnapPx = 24.0;
+
+    private readonly Dispatcher _dispatcher;
     private readonly ConfigStore _configStore;
     private readonly IpcBridge _ipc;
     private readonly string _wwwrootPath;
@@ -21,6 +35,7 @@ public sealed class WindowManager : IDisposable
     private readonly Dictionary<string, HostWidgetDescriptor> _descriptors = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, WidgetWindow> _windows = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (double X, double Y)> _ephemeralPositionOverrides = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _fullscreenMonitorDevices = new(StringComparer.OrdinalIgnoreCase);
 
     private CoreWebView2Environment? _sharedEnv;
     private SettingsWindow? _settingsWindow;
@@ -29,11 +44,21 @@ public sealed class WindowManager : IDisposable
     private readonly DispatcherTimer _zOrderTimer;
     private int _zOrderRetryCount;
     private int _fullscreenPollCounter;
-    private bool _isFullscreenAppActive;
+
+    // Dynamic Island 60Hz hover/click-through arbitration state
+    private bool _islandExpanded;
+    private bool _islandHoverPublished;
+    private bool _lastSentIslandExpanded;
+    private bool _lastSentIslandForceHidden;
+    private long _islandHoverEnterTickMs;
+    private long _islandLeaveTickMs;
+    private volatile bool _islandPointerCaptured;
+
     private bool _disposed;
 
     public WindowManager(ConfigStore configStore, IpcBridge ipc, string wwwrootPath, string cacheRootPath)
     {
+        _dispatcher = Dispatcher.CurrentDispatcher;
         _configStore = configStore;
         _ipc = ipc;
         _wwwrootPath = wwwrootPath;
@@ -45,6 +70,8 @@ public sealed class WindowManager : IDisposable
 
         _zOrderTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
         _zOrderTimer.Tick += (_, _) => EnsureWidgetsTopMost();
+
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
     }
 
     public void RegisterWidget(HostWidgetDescriptor descriptor)
@@ -75,14 +102,77 @@ public sealed class WindowManager : IDisposable
     {
         if (_disposed || _sharedEnv is null) return;
 
+        bool isIslandMode = string.Equals(config.General.TopCardMode, "island", StringComparison.OrdinalIgnoreCase);
+        bool topCardVisible = config.Widgets.TryGetValue("song", out var songCfg) && songCfg.Visible;
+
+        bool ShouldBeOpen(string id, HostWidgetDescriptor desc)
+        {
+            if (desc.IsDynamicIsland)
+            {
+                return isIslandMode && topCardVisible;
+            }
+            if (string.Equals(id, "song", StringComparison.OrdinalIgnoreCase))
+            {
+                return !isIslandMode && topCardVisible;
+            }
+            return config.Widgets.TryGetValue(id, out var wc) && wc.Visible;
+        }
+
+        // First close widgets that should no longer be visible so Bento <-> Island switching never overlaps.
+        foreach (var kv in _descriptors)
+        {
+            if (!ShouldBeOpen(kv.Key, kv.Value))
+            {
+                CloseWidget(kv.Key);
+            }
+        }
+
         foreach (var kv in _descriptors)
         {
             string id = kv.Key;
             var desc = kv.Value;
 
-            if (!config.Widgets.TryGetValue(id, out var widgetCfg) || !widgetCfg.Visible)
+            if (!ShouldBeOpen(id, desc))
             {
-                CloseWidget(id);
+                continue;
+            }
+
+            if (desc.IsDynamicIsland)
+            {
+                if (_windows.TryGetValue(id, out var existingIsland))
+                {
+                    existingIsland.ApplyBounds(ComputeIslandBounds(config.Island, existingIsland.Hwnd));
+                }
+                else
+                {
+                    ResetIslandRuntimeState();
+                    Rectangle bounds = ComputeIslandBounds(config.Island, IntPtr.Zero);
+                    var effectiveCfg = new WidgetInstanceConfig
+                    {
+                        Visible = true,
+                        X = bounds.Left,
+                        Y = bounds.Top,
+                        Width = bounds.Width,
+                        Height = bounds.Height,
+                        Locked = true,
+                        ClickThrough = true,
+                        HoverAutoHide = false,
+                        HideWithTopCards = true
+                    };
+
+                    var win = new WidgetWindow(desc, effectiveCfg, _ipc, _wwwrootPath, _cacheRootPath);
+                    win.BoundsMoved += OnWidgetMoved;
+                    _windows[id] = win;
+                    _ipc.RegisterTarget(win);
+                    win.Show();
+                    win.ApplyBounds(ComputeIslandBounds(config.Island, win.Hwnd));
+                    await win.InitializeWebViewAsync(_sharedEnv);
+                }
+                continue;
+            }
+
+            if (!config.Widgets.TryGetValue(id, out var widgetCfg))
+            {
                 continue;
             }
 
@@ -118,6 +208,128 @@ public sealed class WindowManager : IDisposable
         EnsureWidgetsTopMost();
     }
 
+    public void UpdateIslandHitbox(IslandHitbox hitbox)
+    {
+        if (_windows.TryGetValue("island", out var win))
+        {
+            win.SetIslandHitbox(hitbox);
+        }
+    }
+
+    public void SetIslandPointerCapture(bool active)
+    {
+        _islandPointerCaptured = active;
+    }
+
+    public IReadOnlyList<MonitorDisplayInfo> GetMonitorInfos()
+    {
+        var screens = Wf.Screen.AllScreens;
+        if (screens.Length == 0) return Array.Empty<MonitorDisplayInfo>();
+
+        var ordered = screens
+            .OrderByDescending(s => s.Primary)
+            .ThenBy(s => s.Bounds.Left)
+            .ThenBy(s => s.Bounds.Top)
+            .ToArray();
+
+        var result = new List<MonitorDisplayInfo>(ordered.Length);
+        for (int i = 0; i < ordered.Length; i++)
+        {
+            var s = ordered[i];
+            int idx = i + 1;
+            string label = s.Primary
+                ? $"显示器 {idx}（主屏 · {s.Bounds.Width}×{s.Bounds.Height}）"
+                : $"显示器 {idx}（{s.Bounds.Width}×{s.Bounds.Height}）";
+            result.Add(new MonitorDisplayInfo(
+                DeviceName: s.DeviceName,
+                Label: label,
+                IsPrimary: s.Primary,
+                Width: s.Bounds.Width,
+                Height: s.Bounds.Height));
+        }
+        return result;
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        _dispatcher.BeginInvoke(() =>
+        {
+            if (_disposed) return;
+            RepositionIslandWindow(_configStore.Current);
+        });
+    }
+
+    private void RepositionIslandWindow(AppConfig config)
+    {
+        if (_windows.TryGetValue("island", out var win) && !win.IsDisposed)
+        {
+            win.ApplyBounds(ComputeIslandBounds(config.Island, win.Hwnd));
+        }
+    }
+
+    private static Wf.Screen? ResolveTargetScreen(string? monitorDeviceName)
+    {
+        var screens = Wf.Screen.AllScreens;
+        if (screens.Length == 0) return Wf.Screen.PrimaryScreen;
+
+        if (!string.IsNullOrWhiteSpace(monitorDeviceName))
+        {
+            string target = monitorDeviceName.Trim();
+            foreach (var s in screens)
+            {
+                if (string.Equals(s.DeviceName, target, StringComparison.OrdinalIgnoreCase))
+                {
+                    return s;
+                }
+            }
+        }
+
+        return Wf.Screen.PrimaryScreen ?? screens[0];
+    }
+
+    private static Rectangle ComputeIslandBounds(IslandConfig islandCfg, IntPtr hwnd)
+    {
+        var screen = ResolveTargetScreen(islandCfg.MonitorDeviceName);
+        Rectangle screenBounds = screen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+
+        uint dpi = 0;
+        try
+        {
+            if (hwnd != IntPtr.Zero)
+            {
+                dpi = NativeMethods.GetDpiForWindow(hwnd);
+            }
+            if (dpi == 0)
+            {
+                dpi = NativeMethods.GetDpiForSystem();
+            }
+        }
+        catch { }
+
+        double scale = dpi > 0 ? Math.Clamp(dpi / 96.0, 1.0, 4.0) : 1.0;
+        int winW = Math.Clamp((int)Math.Round(IslandLogicalWidth * scale), 60, Math.Max(60, screenBounds.Width));
+        int winH = Math.Clamp((int)Math.Round(IslandLogicalHeight * scale), 40, Math.Max(40, screenBounds.Height));
+
+        int y = screenBounds.Top;
+        double centerLeft = screenBounds.Left + (screenBounds.Width - winW) / 2.0;
+        int maxLeft = Math.Max(screenBounds.Left, screenBounds.Right - winW);
+        int x = (int)Math.Clamp(Math.Round(centerLeft + islandCfg.HorizontalOffsetPx), screenBounds.Left, maxLeft);
+
+        return new Rectangle(x, y, winW, winH);
+    }
+
+    private void ResetIslandRuntimeState()
+    {
+        _islandExpanded = false;
+        _islandHoverPublished = false;
+        _lastSentIslandExpanded = false;
+        _lastSentIslandForceHidden = false;
+        _islandHoverEnterTickMs = 0;
+        _islandLeaveTickMs = 0;
+        _islandPointerCaptured = false;
+    }
+
     public ScreenRect? TryGetWidgetScreenRect(string widgetId)
     {
         return _windows.TryGetValue(widgetId, out var win)
@@ -137,6 +349,10 @@ public sealed class WindowManager : IDisposable
     {
         if (_windows.Remove(widgetId, out var win))
         {
+            if (win.IsDynamicIsland)
+            {
+                ResetIslandRuntimeState();
+            }
             _ipc.UnregisterTarget(widgetId);
             try { win.Close(); } catch { }
         }
@@ -200,6 +416,26 @@ public sealed class WindowManager : IDisposable
 
     private void OnWidgetMoved(string widgetId, double x, double y)
     {
+        if (_descriptors.TryGetValue(widgetId, out var desc) && desc.IsDynamicIsland)
+        {
+            var cfg = _configStore.Current;
+            var screen = ResolveTargetScreen(cfg.Island.MonitorDeviceName);
+            Rectangle sb = screen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+
+            int winW = _windows.TryGetValue(widgetId, out var win) && !win.IsDisposed
+                ? win.Width
+                : ComputeIslandBounds(cfg.Island, IntPtr.Zero).Width;
+
+            double centerLeft = sb.Left + (sb.Width - winW) / 2.0;
+            double minOffset = sb.Left - centerLeft;
+            double maxOffset = Math.Max(sb.Left, sb.Right - winW) - centerLeft;
+            double rawOffset = Math.Clamp(x - centerLeft, minOffset, maxOffset);
+            double snappedOffset = Math.Abs(rawOffset) <= IslandCenterSnapPx ? 0.0 : Math.Round(rawOffset);
+
+            _configStore.Update(c => c.Island.HorizontalOffsetPx = snappedOffset);
+            return;
+        }
+
         if (_ephemeralPositionOverrides.ContainsKey(widgetId))
         {
             _ephemeralPositionOverrides[widgetId] = (x, y);
@@ -227,29 +463,32 @@ public sealed class WindowManager : IDisposable
             if (_fullscreenPollCounter >= 30) // ~480ms
             {
                 _fullscreenPollCounter = 0;
-                _isFullscreenAppActive = IsForegroundAppFullscreen();
+                UpdateFullscreenMonitors();
             }
         }
-        else
+        else if (_fullscreenMonitorDevices.Count > 0)
         {
-            _isFullscreenAppActive = false;
+            _fullscreenMonitorDevices.Clear();
         }
 
         bool altHeld = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
         bool hasCursor = NativeMethods.GetCursorPos(out var pt);
 
-        bool forceHideTopCards = cfg.General.TopCardsHidden ||
-                                 (cfg.General.AutoHideOnFullscreen && _isFullscreenAppActive);
-        bool forceHideLyric = cfg.General.AutoHideOnFullscreen &&
-                              cfg.General.HideLyricOnFullscreen &&
-                              _isFullscreenAppActive;
-
         foreach (var win in _windows.Values)
         {
-            bool forceHidden = win.HideWithTopCards ? forceHideTopCards : forceHideLyric;
+            bool isScreenFullscreen = cfg.General.AutoHideOnFullscreen && IsWindowOnFullscreenMonitor(win);
+            bool forceHidden = win.HideWithTopCards
+                ? (cfg.General.TopCardsHidden || isScreenFullscreen)
+                : (cfg.General.HideLyricOnFullscreen && isScreenFullscreen);
             bool altInteractive = !forceHidden && win.AllowAltDrag && altHeld;
-            bool hoverHidden = false;
 
+            if (win.IsDynamicIsland)
+            {
+                TickDynamicIsland(win, cfg, forceHidden, altInteractive, hasCursor, pt);
+                continue;
+            }
+
+            bool hoverHidden = false;
             if (!forceHidden && win.HoverAutoHide && !altHeld && !win.IsDragging && hasCursor)
             {
                 var rectOpt = win.TryGetScreenRectThreadSafe();
@@ -268,61 +507,231 @@ public sealed class WindowManager : IDisposable
         }
     }
 
-    private bool IsForegroundAppFullscreen()
+    private void TickDynamicIsland(
+        WidgetWindow win,
+        AppConfig cfg,
+        bool forceHidden,
+        bool altInteractive,
+        bool hasCursor,
+        NativeMethods.POINT pt)
     {
-        try
+        if (forceHidden)
         {
-            if (NativeMethods.SHQueryUserNotificationState(out int quns) == 0 &&
-                quns == NativeMethods.QUNS_RUNNING_D3D_FULL_SCREEN)
-            {
-                return true;
-            }
+            _islandExpanded = false;
+            _islandHoverEnterTickMs = 0;
+            _islandLeaveTickMs = 0;
+            _islandPointerCaptured = false;
 
-            IntPtr fg = NativeMethods.GetForegroundWindow();
-            if (fg == IntPtr.Zero ||
-                fg == NativeMethods.GetDesktopWindow() ||
-                fg == NativeMethods.GetShellWindow())
-            {
-                return false;
-            }
+            win.SetIslandInteractionState(allowMouseInput: false, forceHidden: true, altInteractive: false);
+            PublishIslandHoverIfChanged(expanded: false, forceHidden: true);
+            win.StepOpacity(0.0);
+            return;
+        }
 
-            foreach (var win in _windows.Values)
+        bool pointerInHitbox = false;
+        if (hasCursor)
+        {
+            var rectOpt = win.TryGetScreenRectThreadSafe();
+            if (rectOpt.HasValue && rectOpt.Value.Width > 0 && rectOpt.Value.Height > 0)
             {
-                if (win.Hwnd == fg) return false;
-            }
-            if (_settingsWindow is not null && !_settingsWindow.IsDisposed && _settingsWindow.IsHandleCreated && _settingsWindow.Handle == fg)
-            {
-                return false;
-            }
-
-            if (!NativeMethods.IsWindowVisible(fg) || NativeMethods.IsIconic(fg))
-                return false;
-
-            var cls = new StringBuilder(64);
-            if (NativeMethods.GetClassName(fg, cls, cls.Capacity) > 0)
-            {
-                string c = cls.ToString();
-                if (c is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
-                    or "Windows.UI.Core.CoreWindow" or "NotifyIconOverflowWindow"
-                    or "TopLevelWindowForOverflowXamlIsland")
+                var winRect = rectOpt.Value;
+                var hb = win.GetIslandHitbox();
+                if (hb.ViewportWidth > 0 && hb.ViewportHeight > 0 && hb.Width > 0 && hb.Height > 0)
                 {
-                    return false;
+                    double scaleX = winRect.Width / hb.ViewportWidth;
+                    double scaleY = winRect.Height / hb.ViewportHeight;
+                    double left = winRect.Left + hb.X * scaleX;
+                    double top = winRect.Top + hb.Y * scaleY;
+                    double right = left + hb.Width * scaleX;
+                    double bottom = top + hb.Height * scaleY;
+                    pointerInHitbox = pt.X >= left && pt.X <= right && pt.Y >= top && pt.Y <= bottom;
                 }
             }
+        }
 
-            int screenW = NativeMethods.GetSystemMetrics(0);
-            int screenH = NativeMethods.GetSystemMetrics(1);
-            if (screenW <= 0 || screenH <= 0) return false;
+        long now = Environment.TickCount64;
+        bool mouseButtonDown =
+            (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0 ||
+            (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RBUTTON) & 0x8000) != 0;
 
-            if (!NativeMethods.GetWindowRect(fg, out var r)) return false;
+        if (!_islandExpanded)
+        {
+            _islandLeaveTickMs = 0;
+            if (pointerInHitbox && !mouseButtonDown && !win.IsDragging)
+            {
+                if (_islandHoverEnterTickMs == 0)
+                {
+                    _islandHoverEnterTickMs = now;
+                }
 
-            // Covers full primary screen including taskbar (normal maximized apps stop above taskbar)
-            return r.Left <= 0 && r.Top <= 0 && r.Right >= screenW && r.Bottom >= screenH;
+                if (now - _islandHoverEnterTickMs >= cfg.Island.HoverDwellMs)
+                {
+                    _islandExpanded = true;
+                    _islandHoverEnterTickMs = 0;
+                }
+            }
+            else
+            {
+                _islandHoverEnterTickMs = 0;
+            }
+        }
+        else
+        {
+            _islandHoverEnterTickMs = 0;
+            if (pointerInHitbox || _islandPointerCaptured || altInteractive || win.IsDragging)
+            {
+                _islandLeaveTickMs = 0;
+            }
+            else
+            {
+                if (_islandLeaveTickMs == 0)
+                {
+                    _islandLeaveTickMs = now;
+                }
+
+                if (now - _islandLeaveTickMs >= cfg.Island.CollapseDelayMs)
+                {
+                    _islandExpanded = false;
+                    _islandLeaveTickMs = 0;
+                    _islandPointerCaptured = false;
+                }
+            }
+        }
+
+        // Zero-dead-zone click-through:
+        // - Collapsed: always click-through unless Alt-dragging.
+        // - Expanded: interactive ONLY while cursor is inside hitbox, pointer-captured (e.g. volume drag), or Alt-held.
+        //   Immediately restores click-through the tick cursor leaves hitbox so adjacent browser tabs stay clickable.
+        bool allowMouseInput = _islandExpanded
+            ? (pointerInHitbox || _islandPointerCaptured || altInteractive)
+            : altInteractive;
+
+        win.SetIslandInteractionState(allowMouseInput, forceHidden: false, altInteractive: altInteractive);
+        PublishIslandHoverIfChanged(expanded: _islandExpanded, forceHidden: false);
+        win.StepOpacity(1.0);
+    }
+
+    private void PublishIslandHoverIfChanged(bool expanded, bool forceHidden)
+    {
+        if (_islandHoverPublished &&
+            _lastSentIslandExpanded == expanded &&
+            _lastSentIslandForceHidden == forceHidden)
+        {
+            return;
+        }
+
+        _islandHoverPublished = true;
+        _lastSentIslandExpanded = expanded;
+        _lastSentIslandForceHidden = forceHidden;
+        _ipc.Publish("island:hover", new { expanded, forceHidden }, sticky: true);
+    }
+
+    private bool IsWindowOnFullscreenMonitor(WidgetWindow win)
+    {
+        if (_fullscreenMonitorDevices.Count == 0) return false;
+        try
+        {
+            Wf.Screen? screen = null;
+            var rectOpt = win.TryGetScreenRectThreadSafe();
+            if (rectOpt.HasValue)
+            {
+                var r = rectOpt.Value;
+                screen = Wf.Screen.FromRectangle(new Rectangle(r.Left, r.Top, Math.Max(1, r.Width), Math.Max(1, r.Height)));
+            }
+            else if (win.Hwnd != IntPtr.Zero)
+            {
+                screen = Wf.Screen.FromHandle(win.Hwnd);
+            }
+
+            return screen is not null && _fullscreenMonitorDevices.Contains(screen.DeviceName);
         }
         catch
         {
             return false;
         }
+    }
+
+    private void UpdateFullscreenMonitors()
+    {
+        _fullscreenMonitorDevices.Clear();
+        try
+        {
+            bool d3dFull = NativeMethods.SHQueryUserNotificationState(out int quns) == 0 &&
+                           quns == NativeMethods.QUNS_RUNNING_D3D_FULL_SCREEN;
+
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            bool validFg = IsExternalVisibleForegroundWindow(fg);
+
+            if (validFg && NativeMethods.GetWindowRect(fg, out var r))
+            {
+                foreach (var screen in Wf.Screen.AllScreens)
+                {
+                    var sb = screen.Bounds;
+                    // Covers full monitor including taskbar (normal maximized apps stop above taskbar)
+                    if (r.Left <= sb.Left && r.Top <= sb.Top && r.Right >= sb.Right && r.Bottom >= sb.Bottom)
+                    {
+                        _fullscreenMonitorDevices.Add(screen.DeviceName);
+                    }
+                }
+
+                if (_fullscreenMonitorDevices.Count == 0 && d3dFull)
+                {
+                    var fgScreen = Wf.Screen.FromHandle(fg);
+                    if (fgScreen is not null)
+                    {
+                        _fullscreenMonitorDevices.Add(fgScreen.DeviceName);
+                    }
+                }
+            }
+            else if (d3dFull)
+            {
+                var primary = Wf.Screen.PrimaryScreen;
+                if (primary is not null)
+                {
+                    _fullscreenMonitorDevices.Add(primary.DeviceName);
+                }
+            }
+        }
+        catch { }
+    }
+
+    private bool IsExternalVisibleForegroundWindow(IntPtr fg)
+    {
+        if (fg == IntPtr.Zero ||
+            fg == NativeMethods.GetDesktopWindow() ||
+            fg == NativeMethods.GetShellWindow())
+        {
+            return false;
+        }
+
+        foreach (var win in _windows.Values)
+        {
+            if (win.Hwnd == fg) return false;
+        }
+
+        if (_settingsWindow is not null && !_settingsWindow.IsDisposed && _settingsWindow.IsHandleCreated && _settingsWindow.Handle == fg)
+        {
+            return false;
+        }
+
+        if (!NativeMethods.IsWindowVisible(fg) || NativeMethods.IsIconic(fg))
+        {
+            return false;
+        }
+
+        var cls = new StringBuilder(64);
+        if (NativeMethods.GetClassName(fg, cls, cls.Capacity) > 0)
+        {
+            string c = cls.ToString();
+            if (c is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
+                or "Windows.UI.Core.CoreWindow" or "NotifyIconOverflowWindow"
+                or "TopLevelWindowForOverflowXamlIsland")
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public void EnsureWidgetsTopMost()
@@ -402,6 +811,7 @@ public sealed class WindowManager : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         _animTimer.Stop();
         _zOrderTimer.Stop();
         CloseSettingsWindow();

@@ -1,4 +1,5 @@
 using System;
+using System.Threading.Tasks;
 
 namespace AwaDesk.Music;
 
@@ -7,13 +8,13 @@ namespace AwaDesk.Music;
 /// Automatically switches to whichever player is actively playing; if both play simultaneously, prefers the most
 /// recently active one (defaulting to Spotify); if both are paused, preserves the last active player's snapshot.
 /// </summary>
-public sealed class CompositeMusicProvider : IMusicProvider
+public sealed class CompositeMusicProvider : IMusicProvider, IMediaControlProvider
 {
     private readonly SmtcMusicProvider _smtc;
     private readonly KuwoMusicProvider _kuwo;
     private readonly Func<string>? _providerModeGetter;
 
-    private string? _activeSourceId;
+    private volatile string? _activeSourceId;
     private string? _lastPlayingSourceId;
     private bool _wasSmtcPlaying;
     private bool _wasKuwoPlaying;
@@ -128,6 +129,37 @@ public sealed class CompositeMusicProvider : IMusicProvider
         _wasSmtcPlaying = smtcPlaying;
         _wasKuwoPlaying = kuwoPlaying;
         return true;
+    }
+
+    private IMediaControlProvider? ResolveActiveControlProvider()
+    {
+        if (_disposed) return null;
+        string? active = _activeSourceId;
+        if (string.Equals(active, _smtc.Id, StringComparison.Ordinal)) return _smtc;
+        if (string.Equals(active, _kuwo.Id, StringComparison.Ordinal)) return _kuwo;
+        return null;
+    }
+
+    public MediaControlCapabilities GetCapabilities()
+    {
+        var active = ResolveActiveControlProvider();
+        return active is not null
+            ? active.GetCapabilities()
+            : new MediaControlCapabilities(false, false, false, false, false, "");
+    }
+
+    public Task<bool> ExecuteControlAsync(MediaControlAction action)
+    {
+        var active = ResolveActiveControlProvider();
+        return active is not null
+            ? active.ExecuteControlAsync(action)
+            : Task.FromResult(false);
+    }
+
+    public bool TryFocusPlayerWindow()
+    {
+        var active = ResolveActiveControlProvider();
+        return active is not null && active.TryFocusPlayerWindow();
     }
 
     public void Dispose()

@@ -204,6 +204,25 @@ public sealed class AudioSensor : ISensorPlugin, IAudioEndpointVolumeCallback, I
         ScheduleRebind();
     }
 
+    public void SetVolumeScalar(float scalar)
+    {
+        if (_disposed) return;
+        float clamped = float.IsFinite(scalar) ? Math.Clamp(scalar, 0f, 1f) : 0f;
+        _dispatcher.BeginInvoke(DispatcherPriority.Normal, () => SetVolumeScalarOnSta(clamped));
+    }
+
+    public void SetMute(bool muted)
+    {
+        if (_disposed) return;
+        _dispatcher.BeginInvoke(DispatcherPriority.Normal, () => SetMuteOnSta(muted));
+    }
+
+    public void ToggleMute()
+    {
+        if (_disposed) return;
+        _dispatcher.BeginInvoke(DispatcherPriority.Normal, ToggleMuteOnSta);
+    }
+
     public IReadOnlyList<AudioDeviceInfo> GetActiveRenderDevices()
     {
         if (_disposed) return Array.Empty<AudioDeviceInfo>();
@@ -364,6 +383,93 @@ public sealed class AudioSensor : ISensorPlugin, IAudioEndpointVolumeCallback, I
 
         CommitSnapshotOnSta(0f, 0f, 0f, forcePublish: true);
         DeviceOrVolumeChanged?.Invoke();
+    }
+
+    private void SetVolumeScalarOnSta(float scalar)
+    {
+        if (_disposed) return;
+        try
+        {
+            if (_endpointVolume is null)
+            {
+                RebindDeviceOnSta();
+            }
+            if (_endpointVolume is null) return;
+
+            Guid eventContext = Guid.Empty;
+            int hr = _endpointVolume.SetMasterVolumeLevelScalar(scalar, ref eventContext);
+            if (hr != 0)
+            {
+                RebindDeviceOnSta();
+                if (_endpointVolume is not null)
+                {
+                    _endpointVolume.SetMasterVolumeLevelScalar(scalar, ref eventContext);
+                }
+            }
+        }
+        catch { }
+
+        RefreshOnSta();
+    }
+
+    private void SetMuteOnSta(bool muted)
+    {
+        if (_disposed) return;
+        try
+        {
+            if (_endpointVolume is null)
+            {
+                RebindDeviceOnSta();
+            }
+            if (_endpointVolume is null) return;
+
+            Guid eventContext = Guid.Empty;
+            int hr = _endpointVolume.SetMute(muted, ref eventContext);
+            if (hr != 0)
+            {
+                RebindDeviceOnSta();
+                if (_endpointVolume is not null)
+                {
+                    _endpointVolume.SetMute(muted, ref eventContext);
+                }
+            }
+        }
+        catch { }
+
+        RefreshOnSta();
+    }
+
+    private void ToggleMuteOnSta()
+    {
+        if (_disposed) return;
+        try
+        {
+            if (_endpointVolume is null)
+            {
+                RebindDeviceOnSta();
+            }
+            if (_endpointVolume is null) return;
+
+            bool currentMuted = _isMuted;
+            if (_endpointVolume.GetMute(out bool hwMuted) == 0)
+            {
+                currentMuted = hwMuted;
+            }
+
+            Guid eventContext = Guid.Empty;
+            int hr = _endpointVolume.SetMute(!currentMuted, ref eventContext);
+            if (hr != 0)
+            {
+                RebindDeviceOnSta();
+                if (_endpointVolume is not null)
+                {
+                    _endpointVolume.SetMute(!currentMuted, ref eventContext);
+                }
+            }
+        }
+        catch { }
+
+        RefreshOnSta();
     }
 
     private void StepWaveOnSta()

@@ -1,9 +1,13 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AwaDesk.Windowing;
 using Windows.Media;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
@@ -15,7 +19,7 @@ namespace AwaDesk.Music;
 /// Strictly matches only Spotify sessions (never Chrome/Edge/WeChat video sessions), updates cached state
 /// via WinRT events with timeout-protected async reads, and serves TryPoll() lock-fast without blocking.
 /// </summary>
-public sealed class SmtcMusicProvider : IMusicProvider
+public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
 {
     private const long ManagerRetryIntervalMs = 5000;
     private const long SessionRescanIntervalMs = 2000;
@@ -43,6 +47,9 @@ public sealed class SmtcMusicProvider : IMusicProvider
     private string _localCoverUrl = "";
     private string _trackKey = "";
     private bool _isPaused = true;
+    private bool _canPlayPause;
+    private bool _canPrevious;
+    private bool _canNext;
     private bool _hasTimeline;
     private double _timelineBasePosMs;
     private int _timelineEndMs;
@@ -291,6 +298,9 @@ public sealed class SmtcMusicProvider : IMusicProvider
             _localCoverUrl = "";
             _trackKey = "";
             _isPaused = true;
+            _canPlayPause = false;
+            _canPrevious = false;
+            _canNext = false;
             _hasTimeline = false;
             _timelineBasePosMs = 0;
             _timelineEndMs = 0;
@@ -324,10 +334,19 @@ public sealed class SmtcMusicProvider : IMusicProvider
             if (pb is not null)
             {
                 bool isPaused = pb.PlaybackStatus != GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                var controls = pb.Controls;
+                bool canPlayPause = controls is not null &&
+                                    (controls.IsPlayPauseToggleEnabled || controls.IsPlayEnabled || controls.IsPauseEnabled);
+                bool canPrevious = controls is not null && controls.IsPreviousEnabled;
+                bool canNext = controls is not null && controls.IsNextEnabled;
+
                 lock (_stateLock)
                 {
                     _hasSession = true;
                     _isPaused = isPaused;
+                    _canPlayPause = canPlayPause;
+                    _canPrevious = canPrevious;
+                    _canNext = canNext;
                 }
             }
         }
@@ -421,6 +440,9 @@ public sealed class SmtcMusicProvider : IMusicProvider
 
             // Read fresh playback & timeline snapshot alongside the new metadata
             bool? freshIsPaused = null;
+            bool? freshCanPlayPause = null;
+            bool? freshCanPrevious = null;
+            bool? freshCanNext = null;
             double? freshPosMs = null;
             int freshEndMs = 0;
             DateTimeOffset freshUpdatedUtc = default;
@@ -431,6 +453,11 @@ public sealed class SmtcMusicProvider : IMusicProvider
                 if (pb is not null)
                 {
                     freshIsPaused = pb.PlaybackStatus != GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                    var controls = pb.Controls;
+                    freshCanPlayPause = controls is not null &&
+                                        (controls.IsPlayPauseToggleEnabled || controls.IsPlayEnabled || controls.IsPauseEnabled);
+                    freshCanPrevious = controls is not null && controls.IsPreviousEnabled;
+                    freshCanNext = controls is not null && controls.IsNextEnabled;
                 }
 
                 var tl = session.GetTimelineProperties();
@@ -466,6 +493,18 @@ public sealed class SmtcMusicProvider : IMusicProvider
                 if (freshIsPaused.HasValue)
                 {
                     _isPaused = freshIsPaused.Value;
+                }
+                if (freshCanPlayPause.HasValue)
+                {
+                    _canPlayPause = freshCanPlayPause.Value;
+                }
+                if (freshCanPrevious.HasValue)
+                {
+                    _canPrevious = freshCanPrevious.Value;
+                }
+                if (freshCanNext.HasValue)
+                {
+                    _canNext = freshCanNext.Value;
                 }
 
                 if (freshPosMs.HasValue)
@@ -720,6 +759,181 @@ public sealed class SmtcMusicProvider : IMusicProvider
             return (true, await task.ConfigureAwait(false));
         }
         return (false, default);
+    }
+
+    public MediaControlCapabilities GetCapabilities()
+    {
+        if (_disposed)
+        {
+            return new MediaControlCapabilities(false, false, false, false, false, Id);
+        }
+
+        lock (_stateLock)
+        {
+            if (!_hasSession)
+            {
+                return new MediaControlCapabilities(false, false, false, false, false, Id);
+            }
+
+            bool canControl = _canPlayPause || _canPrevious || _canNext;
+            return new MediaControlCapabilities(
+                CanControl: canControl,
+                CanPlayPause: _canPlayPause,
+                CanPrevious: _canPrevious,
+                CanNext: _canNext,
+                CanFocusPlayer: true,
+                ActiveSource: Id);
+        }
+    }
+
+    public async Task<bool> ExecuteControlAsync(MediaControlAction action)
+    {
+        if (_disposed) return false;
+
+        GlobalSystemMediaTransportControlsSession? session;
+        lock (_sessionLock) { session = _session; }
+        if (session is null) return false;
+
+        bool isPausedSnapshot;
+        lock (_stateLock) { isPausedSnapshot = _isPaused; }
+
+        try
+        {
+            switch (action)
+            {
+                case MediaControlAction.TogglePlayPause:
+                {
+                    var (ok, res) = await WaitWithTimeoutAsync(
+                        session.TryTogglePlayPauseAsync().AsTask(),
+                        MediaPropsTimeoutMs,
+                        _disposeCts.Token).ConfigureAwait(false);
+                    if (ok && res) return true;
+
+                    var fallbackTask = isPausedSnapshot
+                        ? session.TryPlayAsync().AsTask()
+                        : session.TryPauseAsync().AsTask();
+                    var (okFb, resFb) = await WaitWithTimeoutAsync(
+                        fallbackTask,
+                        MediaPropsTimeoutMs,
+                        _disposeCts.Token).ConfigureAwait(false);
+                    return okFb && resFb;
+                }
+                case MediaControlAction.Previous:
+                {
+                    var (ok, res) = await WaitWithTimeoutAsync(
+                        session.TrySkipPreviousAsync().AsTask(),
+                        MediaPropsTimeoutMs,
+                        _disposeCts.Token).ConfigureAwait(false);
+                    return ok && res;
+                }
+                case MediaControlAction.Next:
+                {
+                    var (ok, res) = await WaitWithTimeoutAsync(
+                        session.TrySkipNextAsync().AsTask(),
+                        MediaPropsTimeoutMs,
+                        _disposeCts.Token).ConfigureAwait(false);
+                    return ok && res;
+                }
+                default:
+                    return false;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool TryFocusPlayerWindow()
+    {
+        if (_disposed) return false;
+
+        IntPtr targetHwnd = IntPtr.Zero;
+        var pids = new HashSet<uint>();
+        Process[] procs = Array.Empty<Process>();
+        try
+        {
+            procs = Process.GetProcessesByName("Spotify");
+            foreach (var p in procs)
+            {
+                try
+                {
+                    pids.Add((uint)p.Id);
+                    if (targetHwnd == IntPtr.Zero)
+                    {
+                        IntPtr h = p.MainWindowHandle;
+                        if (h != IntPtr.Zero && NativeMethods.IsWindow(h))
+                        {
+                            targetHwnd = h;
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+        finally
+        {
+            foreach (var p in procs)
+            {
+                try { p.Dispose(); } catch { }
+            }
+        }
+
+        if (targetHwnd == IntPtr.Zero && pids.Count > 0)
+        {
+            try
+            {
+                var sb = new StringBuilder(128);
+                IntPtr fallbackHwnd = IntPtr.Zero;
+                NativeMethods.EnumWindows((hWnd, _) =>
+                {
+                    NativeMethods.GetWindowThreadProcessId(hWnd, out uint pid);
+                    if (!pids.Contains(pid)) return true;
+
+                    sb.Clear();
+                    int len = NativeMethods.GetWindowText(hWnd, sb, sb.Capacity);
+                    if (len > 0)
+                    {
+                        if (NativeMethods.IsWindowVisible(hWnd))
+                        {
+                            targetHwnd = hWnd;
+                            return false;
+                        }
+                        if (fallbackHwnd == IntPtr.Zero)
+                        {
+                            fallbackHwnd = hWnd;
+                        }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+
+                if (targetHwnd == IntPtr.Zero)
+                {
+                    targetHwnd = fallbackHwnd;
+                }
+            }
+            catch { }
+        }
+
+        if (targetHwnd == IntPtr.Zero || !NativeMethods.IsWindow(targetHwnd))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (NativeMethods.IsIconic(targetHwnd) || !NativeMethods.IsWindowVisible(targetHwnd))
+            {
+                NativeMethods.ShowWindow(targetHwnd, NativeMethods.SW_RESTORE);
+            }
+            NativeMethods.SetForegroundWindow(targetHwnd);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public void Dispose()
