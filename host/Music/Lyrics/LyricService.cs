@@ -29,7 +29,8 @@ public sealed class LyricService
         {
             new NeteaseLyricSource(),
             new KugouLyricSource(),
-            new QQMusicLyricSource()
+            new QQMusicLyricSource(),
+            new LrclibLyricSource()
         }).ToList();
         _kuwoMetaService = kuwoMetaService ?? new KuwoTrackMetaService();
 
@@ -163,6 +164,7 @@ public sealed class LyricService
                          res.Score >= 0.80 &&
                          durationAligned &&
                          res.Lines.Count >= 3 &&
+                         !LyricParser.HasUnrequestedVersionTag(searchTitle, res.MatchedTitle) &&
                          pending.Count > 0)
                 {
                     // Already have a solid lyric match; cap remaining wait for slow peers to 1.2s
@@ -355,17 +357,34 @@ public sealed class LyricService
             return idx >= 0 ? (priority.Count - idx) * 0.015 : 0.0;
         }
 
-        // 1. Strongly prefer non-Live/non-DJ, duration-aligned (<= 10s diff) verbatim (YRC / KRC / QRC)
+        bool IsDurationAligned(LyricSearchResult c) =>
+            referenceDurationMs is null or <= 30_000 ||
+            c.DurationMs <= 0 ||
+            Math.Abs(c.DurationMs - referenceDurationMs.Value) <= 10_000;
+
+        // Check whether we have an exact, untagged, duration-aligned original synced lyric (e.g. from LRCLIB)
+        // so that a mismatched-artist verbatim cover cannot override a high-confidence original.
+        double bestOriginalSyncScore = candidates
+            .Where(c =>
+                c.Lines.Count >= 3 &&
+                c.Score >= 0.90 &&
+                !LyricParser.HasUnrequestedVersionTag(queryTitle, c.MatchedTitle) &&
+                IsDurationAligned(c))
+            .Select(c => c.Score)
+            .DefaultIfEmpty(0.0)
+            .Max();
+
+        double minVerbatimScore = bestOriginalSyncScore >= 0.90
+            ? Math.Max(0.82, bestOriginalSyncScore - 0.12)
+            : 0.75;
+
+        // 1. Strongly prefer non-Live/non-DJ/non-cover, duration-aligned (<= 10s diff) verbatim (YRC / KRC / QRC)
         var strongVerbatim = candidates
             .Where(c =>
             {
-                if (!c.IsVerbatim || c.Lines.Count < 3 || c.Score < 0.72) return false;
+                if (!c.IsVerbatim || c.Lines.Count < 3 || c.Score < minVerbatimScore) return false;
                 if (LyricParser.HasUnrequestedVersionTag(queryTitle, c.MatchedTitle)) return false;
-                if (referenceDurationMs is > 30_000 && c.DurationMs > 0)
-                {
-                    if (Math.Abs(c.DurationMs - referenceDurationMs.Value) > 10_000)
-                        return false;
-                }
+                if (!IsDurationAligned(c)) return false;
                 return true;
             })
             .OrderByDescending(c =>
@@ -380,13 +399,15 @@ public sealed class LyricService
         return candidates
             .OrderByDescending(c =>
             {
+                bool hasUnrequestedTag = LyricParser.HasUnrequestedVersionTag(queryTitle, c.MatchedTitle);
                 double durAdj = (referenceDurationMs is > 30_000 && c.DurationMs > 0 && Math.Abs(c.DurationMs - referenceDurationMs.Value) > 10_000)
                     ? -0.60
                     : LyricParser.ComputeDurationAdjustment(c.DurationMs, referenceDurationMs);
                 double rank = c.Score + durAdj;
+                if (hasUnrequestedTag) rank -= 0.25;
                 if (c.Lines.Count >= 3) rank += 0.45;
                 else if (c.Lines.Count > 0) rank += 0.10;
-                if (c.IsVerbatim && c.Lines.Count >= 3) rank += 0.16;
+                if (c.IsVerbatim && c.Lines.Count >= 3 && c.Score >= 0.75 && !hasUnrequestedTag) rank += 0.16;
                 if (c.Lines.Any(l => !string.IsNullOrEmpty(l.Translation))) rank += 0.05;
                 rank += GetPriorityBonus(c.Source);
                 return rank;

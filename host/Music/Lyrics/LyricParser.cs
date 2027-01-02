@@ -658,7 +658,7 @@ public static partial class LyricParser
     }
 
     [GeneratedRegex(
-        @"(?:\b(?:live|dj|remix|cover|instrumental|acoustic|unplugged|demo|sped\s*up|slowed|(?:0\.[5-9]|1\.[1-5])x)\b|伴奏|现场|演唱会|dj版|加速版?|慢速版?|翻唱|消音|纯音乐版)",
+        @"(?:\b(?:live|dj|remix|cover|instrumental|acoustic|unplugged|demo|sped\s*up|slowed|(?:0\.[5-9]|1\.[1-5])x|russian\s*ver(?:sion)?|japanese\s*ver(?:sion)?|korean\s*ver(?:sion)?|chinese\s*ver(?:sion)?|piano\s*ver(?:sion)?|duet\s*ver(?:sion)?|orchestral)\b|伴奏|现场|演唱会|dj版|加速版?|慢速版?|翻唱|消音|纯音乐版|俄语版|日语版|韩语版|钢琴版|纯钢琴|翻弹)",
         RegexOptions.IgnoreCase)]
     private static partial Regex VersionVariantRegex();
 
