@@ -206,9 +206,10 @@ public sealed class LyricService
                                        Math.Abs(res.DurationMs - targetDurationMs.Value) <= 5_000;
 
                 bool resHasTranslation = res.Lines.Any(l => !string.IsNullOrEmpty(l.Translation));
+                bool resHasRomanization = res.Lines.Any(l => !string.IsNullOrEmpty(l.Romanization));
                 bool needTranslationWindow = wantTranslation &&
-                                             !resHasTranslation &&
-                                             !LyricParser.IsPredominantlyChinese(res.Lines);
+                                             ((!resHasTranslation && !LyricParser.IsPredominantlyChinese(res.Lines)) ||
+                                              (!resHasRomanization && LyricParser.ContainsKanaOrHangul(res.Lines)));
 
                 // As soon as we have a high-confidence, duration-aligned studio verbatim result,
                 // wait at most 350ms for peers (or 1500ms if bilingual translation is enabled and still missing).
@@ -231,14 +232,17 @@ public sealed class LyricService
                          !LyricParser.HasUnrequestedVersionTag(searchTitle, res.MatchedTitle) &&
                          pending.Count > 0)
                 {
-                    // Already have a solid lyric match; keep at least 1500ms if awaiting domestic human translation
+                    // Already have a solid lyric match; keep 2500ms for domestic sources when awaiting
+                    // bilingual translation or non-Chinese verbatim lyrics (e.g. multi-step Kugou/NetEase).
                     tightenedOnLrc = true;
-                    raceCts.CancelAfter(TimeSpan.FromMilliseconds(needTranslationWindow ? 1500 : 1200));
+                    bool waitDomesticExtended = needTranslationWindow ||
+                                                (!res.IsVerbatim && !LyricParser.IsPredominantlyChinese(res.Lines));
+                    raceCts.CancelAfter(TimeSpan.FromMilliseconds(waitDomesticExtended ? 2500 : 1200));
                 }
             }
         }
 
-        var best = SelectBestResult(valid, searchTitle, targetDurationMs);
+        var best = SelectBestResult(valid, searchTitle, searchAuthor, targetDurationMs);
 
         string? kuwoHdCover = null;
         if (kuwoCoverTask.IsCompletedSuccessfully)
@@ -332,9 +336,24 @@ public sealed class LyricService
             return idx >= 0 ? (sourcePriority.Count - idx) * 0.015 : 0.0;
         }
 
-        static bool IsCrossDurationDonorEligible(LyricSearchResult donor, string queryTitle, int referenceDurationMs)
+        static bool IsCrossDurationDonorEligible(LyricSearchResult donor, string queryTitle, string queryAuthor, int referenceDurationMs)
         {
-            if (donor.Score < 0.80) return false;
+            double minScore;
+            if (LyricParser.IsCrossScriptArtist(queryTitle, donor.MatchedTitle))
+            {
+                minScore = 0.52;
+            }
+            else if (LyricParser.IsCrossScriptArtist(queryAuthor, donor.MatchedArtist) &&
+                     LyricParser.ComputeTextSimilarity(queryTitle, donor.MatchedTitle) >= 0.90)
+            {
+                minScore = 0.62;
+            }
+            else
+            {
+                minScore = 0.80;
+            }
+
+            if (donor.Score < minScore) return false;
             if (LyricParser.HasUnrequestedVersionTag(queryTitle, donor.MatchedTitle)) return false;
             if (referenceDurationMs > 30_000 && donor.DurationMs > 0)
             {
@@ -384,7 +403,7 @@ public sealed class LyricService
                 {
                     if (!donor.Lines.Any(l => !string.IsNullOrEmpty(l.Translation)))
                         continue;
-                    if (!IsCrossDurationDonorEligible(donor, searchTitle, refDur))
+                    if (!IsCrossDurationDonorEligible(donor, searchTitle, searchAuthor, refDur))
                         continue;
 
                     var grafted = LyricParser.TryGraftTranslationsBySequence(
@@ -409,6 +428,79 @@ public sealed class LyricService
             }
         }
 
+        // Cross-source romanization grafting when finalLines still lacks Romanization (non-Chinese tracks)
+        if (finalLines.Count >= 4 &&
+            !finalLines.Any(l => !string.IsNullOrEmpty(l.Romanization)) &&
+            !LyricParser.IsPredominantlyChinese(finalLines))
+        {
+            List<LyricLine>? bestRomaGrafted = null;
+            int bestRomaCount = 0;
+            int bestMatchedCount = 0;
+
+            // Stage 1: Same-duration timestamp-aligned romanization grafting (±800ms)
+            foreach (var donor in valid.OrderByDescending(v => v.Score + LyricParser.ComputeDurationAdjustment(v.DurationMs, targetDurationMs)))
+            {
+                if (!donor.Lines.Any(l => !string.IsNullOrEmpty(l.Romanization)))
+                    continue;
+                if (LyricParser.HasUnrequestedVersionTag(searchTitle, donor.MatchedTitle))
+                    continue;
+                if (refDur > 30_000 && donor.DurationMs > 0 && Math.Abs(donor.DurationMs - refDur) > 10_000)
+                    continue;
+
+                var grafted = LyricParser.TryGraftTranslations(
+                    finalLines,
+                    donor.Lines,
+                    out int matchedCount,
+                    out _,
+                    toleranceMs: 800);
+                if (grafted is not null)
+                {
+                    int romaCount = grafted.Count(l => !string.IsNullOrEmpty(l.Romanization));
+                    if (romaCount > bestRomaCount ||
+                        (romaCount > 0 && romaCount == bestRomaCount && matchedCount > bestMatchedCount))
+                    {
+                        bestRomaGrafted = grafted;
+                        bestRomaCount = romaCount;
+                        bestMatchedCount = matchedCount;
+                    }
+                }
+            }
+
+            // Stage 2: Cross-duration sequence-aligned romanization grafting (handles cross-script artists too)
+            if (bestRomaGrafted is null && finalLines.Count >= 6)
+            {
+                foreach (var donor in valid.OrderByDescending(v => v.Score + GetSourcePriorityBonus(v.Source)))
+                {
+                    if (!donor.Lines.Any(l => !string.IsNullOrEmpty(l.Romanization)))
+                        continue;
+                    if (!IsCrossDurationDonorEligible(donor, searchTitle, searchAuthor, refDur))
+                        continue;
+
+                    var grafted = LyricParser.TryGraftTranslationsBySequence(
+                        finalLines,
+                        donor.Lines,
+                        out int matchedCount,
+                        out _);
+                    if (grafted is not null)
+                    {
+                        int romaCount = grafted.Count(l => !string.IsNullOrEmpty(l.Romanization));
+                        if (romaCount > bestRomaCount ||
+                            (romaCount > 0 && romaCount == bestRomaCount && matchedCount > bestMatchedCount))
+                        {
+                            bestRomaGrafted = grafted;
+                            bestRomaCount = romaCount;
+                            bestMatchedCount = matchedCount;
+                        }
+                    }
+                }
+            }
+
+            if (bestRomaGrafted is not null)
+            {
+                finalLines = bestRomaGrafted;
+            }
+        }
+
         // Cross-duration same-tempo verbatim grafting (runs after translation grafting so grafted Translations are preserved)
         if (!finalVerbatim && finalLines.Count >= 6)
         {
@@ -420,7 +512,7 @@ public sealed class LyricService
             {
                 if (!donor.IsVerbatim)
                     continue;
-                if (!IsCrossDurationDonorEligible(donor, searchTitle, refDur))
+                if (!IsCrossDurationDonorEligible(donor, searchTitle, searchAuthor, refDur))
                     continue;
 
                 var grafted = LyricParser.TryGraftVerbatimBySequence(
@@ -447,7 +539,16 @@ public sealed class LyricService
 
         foreach (var peer in valid.OrderByDescending(v => v.Score + LyricParser.ComputeDurationAdjustment(v.DurationMs, targetDurationMs)))
         {
-            if (peer.Score < 0.70) continue;
+            bool crossScriptHighTitle = LyricParser.IsCrossScriptArtist(searchAuthor, peer.MatchedArtist) &&
+                                        LyricParser.ComputeTextSimilarity(searchTitle, peer.MatchedTitle) >= 0.90 &&
+                                        !LyricParser.HasUnrequestedVersionTag(searchTitle, peer.MatchedTitle);
+            bool dualCrossScriptVerified = LyricParser.IsCrossScriptArtist(searchTitle, peer.MatchedTitle) &&
+                                           !LyricParser.HasUnrequestedVersionTag(searchTitle, peer.MatchedTitle) &&
+                                           finalLines.Count >= 6 &&
+                                           peer.Lines.Count >= 6 &&
+                                           LyricParser.AreSameSongLyrics(finalLines, peer.Lines);
+            double minPeerScore = dualCrossScriptVerified ? 0.55 : (crossScriptHighTitle ? 0.62 : 0.70);
+            if (peer.Score < minPeerScore) continue;
             if (string.IsNullOrWhiteSpace(album) && !string.IsNullOrWhiteSpace(peer.Album))
                 album = peer.Album;
             if (string.IsNullOrWhiteSpace(coverUrl) && !string.IsNullOrWhiteSpace(peer.CoverUrl))
@@ -544,6 +645,7 @@ public sealed class LyricService
     private LyricSearchResult? SelectBestResult(
         List<LyricSearchResult> candidates,
         string queryTitle,
+        string queryAuthor,
         int? targetDurationMs)
     {
         if (candidates.Count == 0) return null;
@@ -575,6 +677,58 @@ public sealed class LyricService
             c.DurationMs <= 0 ||
             Math.Abs(c.DurationMs - referenceDurationMs.Value) <= 5_000;
 
+        // Find a high-confidence, untagged, duration-aligned original candidate (e.g. LRCLIB "花の塔 - Sayuri")
+        // so cross-script domestic candidates (e.g. Kugou/NetEase "花の塔 - さユり") can be cross-verified by lyric text.
+        var referenceOriginal = candidates
+            .Where(c =>
+                c.Lines.Count >= 6 &&
+                c.Score >= 0.90 &&
+                !LyricParser.HasUnrequestedVersionTag(queryTitle, c.MatchedTitle) &&
+                IsDurationAligned(c))
+            .OrderByDescending(c => c.Score + LyricParser.ComputeDurationAdjustment(c.DurationMs, referenceDurationMs))
+            .FirstOrDefault();
+
+        var effectiveScores = new Dictionary<LyricSearchResult, double>(candidates.Count, ReferenceEqualityComparer.Instance);
+        foreach (var c in candidates)
+        {
+            double eff = c.Score;
+            if (c.Lines.Count >= 6 &&
+                !LyricParser.HasUnrequestedVersionTag(queryTitle, c.MatchedTitle) &&
+                IsDurationAligned(c))
+            {
+                bool sameTitleCrossScriptArtist =
+                    LyricParser.IsCrossScriptArtist(queryAuthor, c.MatchedArtist) &&
+                    LyricParser.ComputeTextSimilarity(queryTitle, c.MatchedTitle) >= 0.90;
+
+                if (sameTitleCrossScriptArtist)
+                {
+                    bool verifiedByLyrics = referenceOriginal is not null &&
+                                            !ReferenceEquals(c, referenceOriginal) &&
+                                            LyricParser.AreSameSongLyrics(referenceOriginal.Lines, c.Lines);
+                    bool verifiedByStrictDurationVerbatim = referenceOriginal is null &&
+                                                            c.IsVerbatim &&
+                                                            referenceDurationMs is > 30_000 &&
+                                                            c.DurationMs > 0 &&
+                                                            Math.Abs(c.DurationMs - referenceDurationMs.Value) <= 3_000;
+                    if (verifiedByLyrics || verifiedByStrictDurationVerbatim)
+                    {
+                        eff = Math.Max(c.Score, 0.92);
+                    }
+                }
+                else if (LyricParser.IsCrossScriptArtist(queryTitle, c.MatchedTitle) &&
+                         referenceOriginal is not null &&
+                         !ReferenceEquals(c, referenceOriginal) &&
+                         LyricParser.AreSameSongLyrics(referenceOriginal.Lines, c.Lines))
+                {
+                    // Dual cross-script (romanized title + artist, e.g. "Byoushinwo Kamu - ZUTOMAYO" vs "秒針を噛む - ずっと真夜中でいいのに。"):
+                    // strictly require lyric-body cross-verification against referenceOriginal to guarantee zero false positives.
+                    eff = Math.Max(c.Score, 0.92);
+                }
+            }
+            effectiveScores[c] = eff;
+        }
+        double GetEffectiveScore(LyricSearchResult c) => effectiveScores[c];
+
         // Check whether we have an exact, untagged, duration-aligned original synced lyric (e.g. from LRCLIB)
         // so that a mismatched-artist verbatim cover cannot override a high-confidence original.
         double bestOriginalSyncScore = candidates
@@ -595,15 +749,16 @@ public sealed class LyricService
         var strongVerbatim = candidates
             .Where(c =>
             {
-                if (!c.IsVerbatim || c.Lines.Count < 3 || c.Score < minVerbatimScore) return false;
+                if (!c.IsVerbatim || c.Lines.Count < 3 || GetEffectiveScore(c) < minVerbatimScore) return false;
                 if (LyricParser.HasUnrequestedVersionTag(queryTitle, c.MatchedTitle)) return false;
                 if (!IsDurationAligned(c)) return false;
                 return true;
             })
             .OrderByDescending(c =>
-                c.Score +
+                GetEffectiveScore(c) +
                 LyricParser.ComputeDurationAdjustment(c.DurationMs, referenceDurationMs) +
                 (c.Lines.Any(l => !string.IsNullOrEmpty(l.Translation)) ? 0.04 : 0.0) +
+                (c.Lines.Any(l => !string.IsNullOrEmpty(l.Romanization)) ? 0.02 : 0.0) +
                 GetPriorityBonus(c.Source))
             .FirstOrDefault();
         if (strongVerbatim is not null) return strongVerbatim;
@@ -612,15 +767,16 @@ public sealed class LyricService
         return candidates
             .OrderByDescending(c =>
             {
+                double effScore = GetEffectiveScore(c);
                 bool hasUnrequestedTag = LyricParser.HasUnrequestedVersionTag(queryTitle, c.MatchedTitle);
                 double durAdj = (referenceDurationMs is > 30_000 && c.DurationMs > 0 && Math.Abs(c.DurationMs - referenceDurationMs.Value) > 6_000)
                     ? -0.60
                     : LyricParser.ComputeDurationAdjustment(c.DurationMs, referenceDurationMs);
-                double rank = c.Score + durAdj;
+                double rank = effScore + durAdj;
                 if (hasUnrequestedTag) rank -= 0.25;
                 if (c.Lines.Count >= 3) rank += 0.45;
                 else if (c.Lines.Count > 0) rank += 0.10;
-                if (c.IsVerbatim && c.Lines.Count >= 3 && c.Score >= 0.75 && !hasUnrequestedTag) rank += 0.16;
+                if (c.IsVerbatim && c.Lines.Count >= 3 && effScore >= 0.75 && !hasUnrequestedTag) rank += 0.16;
                 if (c.Lines.Any(l => !string.IsNullOrEmpty(l.Translation))) rank += 0.05;
                 rank += GetPriorityBonus(c.Source);
                 return rank;

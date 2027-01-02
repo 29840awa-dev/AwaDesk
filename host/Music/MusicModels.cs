@@ -43,7 +43,8 @@ public sealed record LyricLine(
     int EndMs,
     string Text,
     string? Translation,
-    IReadOnlyList<LyricWord>? Words);
+    IReadOnlyList<LyricWord>? Words,
+    string? Romanization = null);
 
 public sealed record LyricDocument(
     bool HasLyrics,
@@ -70,7 +71,7 @@ public sealed record LyricSearchResult(
 
 public sealed class LyricCacheEntry
 {
-    public const int CurrentSchemaVersion = 13;
+    public const int CurrentSchemaVersion = 16;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public string Title { get; set; } = "";

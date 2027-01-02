@@ -68,7 +68,7 @@ export const LyricTab: React.FC<LyricTabProps> = ({
       return {
         active: style.customColor,
         dim: `color-mix(in srgb, ${style.customColor} 42%, transparent)`,
-        sub: `color-mix(in srgb, ${style.customColor} 72%, transparent)`,
+        sub: `color-mix(in srgb, ${style.customColor} 94%, transparent)`,
         shadow: style.customShadowColor,
       };
     }
@@ -76,19 +76,23 @@ export const LyricTab: React.FC<LyricTabProps> = ({
       return {
         active: 'rgba(255, 255, 255, 1)',
         dim: 'rgba(255, 255, 255, 0.42)',
-        sub: 'rgba(255, 255, 255, 0.74)',
+        sub: 'rgba(255, 255, 255, 0.96)',
         shadow: 'rgba(0, 0, 0, 0.82)',
       };
     }
     return {
       active: 'rgba(20, 24, 34, 1)',
       dim: 'rgba(20, 24, 34, 0.36)',
-      sub: 'rgba(20, 24, 34, 0.64)',
+      sub: 'rgba(20, 24, 34, 0.92)',
       shadow: 'rgba(255, 255, 255, 0.92)',
     };
   }, [style.colorMode, style.customColor, style.customShadowColor, previewLightBg]);
 
+  const effectiveSubMode = style.subLineMode ?? (style.showTranslation ? 'translation' : 'off');
+  const previewActiveSubOpacity = Math.min(1, Math.max(0.35, style.subLineOpacity + 0.2));
+  const previewInactiveSubOpacity = Math.min(0.95, Math.max(0.28, style.subLineOpacity * 0.85));
   const previewPx = PREVIEW_FONT_SIZE[style.fontSize] ?? 22;
+  const previewSubPx = Math.max(11, Math.round(previewPx * style.subLineFontSize));
   const previewFontFamily = `"${style.primaryFont}", "${style.fallbackFont}", "Microsoft YaHei UI", sans-serif`;
 
   return (
@@ -126,7 +130,34 @@ export const LyricTab: React.FC<LyricTabProps> = ({
               textShadow: `0 2px 6px ${previewColors.shadow}`,
             }}
           >
-            假如把犯得起的错 能错的都错过
+            <div>君が持ってきた漫画</div>
+            {(effectiveSubMode === 'romanization' || effectiveSubMode === 'both') && (
+              <div
+                style={{
+                  marginTop: 2,
+                  fontSize: Math.max(10, Math.round(previewSubPx * 0.9)),
+                  color: previewColors.sub,
+                  opacity: previewInactiveSubOpacity,
+                  fontWeight: 500,
+                  letterSpacing: '0.015em',
+                }}
+              >
+                ki mi ga mo tte ki ta ma n ga
+              </div>
+            )}
+            {(effectiveSubMode === 'translation' || effectiveSubMode === 'both') && (
+              <div
+                style={{
+                  marginTop: 2,
+                  fontSize: Math.max(10, Math.round(previewSubPx * 0.9)),
+                  color: previewColors.sub,
+                  opacity: previewInactiveSubOpacity,
+                  fontWeight: 500,
+                }}
+              >
+                你带来的漫画
+              </div>
+            )}
           </div>
           <div
             style={{
@@ -150,22 +181,36 @@ export const LyricTab: React.FC<LyricTabProps> = ({
                   color: 'transparent',
                 }}
               >
-                应该还来得及去悔过
+                くれた知らない名前のお花
               </span>
             ) : (
-              <span style={{ color: previewColors.active }}>应该还来得及去悔过</span>
+              <span style={{ color: previewColors.active }}>くれた知らない名前のお花</span>
             )}
-            {style.showTranslation && (
+            {(effectiveSubMode === 'romanization' || effectiveSubMode === 'both') && (
               <div
                 style={{
                   marginTop: 3,
-                  fontSize: Math.max(11, Math.round(previewPx * style.subLineFontSize)),
+                  fontSize: previewSubPx,
                   color: previewColors.sub,
-                  opacity: Math.min(1, style.subLineOpacity + 0.35),
-                  fontWeight: 400,
+                  opacity: previewActiveSubOpacity,
+                  fontWeight: 500,
+                  letterSpacing: '0.015em',
                 }}
               >
-                It might still be in time to regret
+                ku re ta shi ra na i na ma e no o ha na
+              </div>
+            )}
+            {(effectiveSubMode === 'translation' || effectiveSubMode === 'both') && (
+              <div
+                style={{
+                  marginTop: effectiveSubMode === 'both' ? 2 : 4,
+                  fontSize: previewSubPx,
+                  color: previewColors.sub,
+                  opacity: previewActiveSubOpacity,
+                  fontWeight: 500,
+                }}
+              >
+                送了我不知名的花朵
               </div>
             )}
           </div>
@@ -409,36 +454,45 @@ export const LyricTab: React.FC<LyricTabProps> = ({
         />
       </SectionCard>
 
-      {/* Translation & Behavior */}
+      {/* Translation, Romanization & Behavior */}
       <SectionCard
-        title="双语翻译与无歌词行为"
-        subtitle="支持外文歌人工中文翻译自动嫁接与纯音乐兜底"
+        title="双语与音译"
+        subtitle="支持外文歌人工中文翻译、日韩音译（罗马音）自动匹配与纯音乐兜底"
         icon={<Languages size={16} color="#e0a458" />}
       >
-        <SettingRow title="显示双语翻译" description="存在人工翻译时在主歌词下方显示译文">
-          <ToggleSwitch
-            checked={style.showTranslation}
-            onChange={(next) => patchLyric({ showTranslation: next })}
+        <SettingRow
+          title="副歌词显示"
+          description="选音译时若歌曲无罗马音将自动回落显示翻译"
+        >
+          <SegmentedControl
+            value={effectiveSubMode}
+            options={[
+              { value: 'off', label: '关闭' },
+              { value: 'translation', label: '中文翻译' },
+              { value: 'romanization', label: '音译' },
+              { value: 'both', label: '译+音' },
+            ]}
+            onChange={(v) => patchLyric({ subLineMode: v, showTranslation: v !== 'off' })}
           />
         </SettingRow>
 
         <SliderRow
-          title="翻译字号比例"
+          title="副歌词字号比例"
           description="相对于主歌词字号的缩放比例"
           value={style.subLineFontSize}
           min={0.45}
-          max={0.85}
+          max={0.9}
           step={0.02}
           formatValue={(v) => `${Math.round(v * 100)}%`}
           onChange={(v) => patchLyric({ subLineFontSize: v }, true)}
         />
 
         <SliderRow
-          title="非当前行翻译透明度"
-          description="调节上下非活跃行的译文存在感"
+          title="副歌词深浅（透明度）"
+          description="实时调节当前行与非当前行副歌词的清晰度与存在感"
           value={style.subLineOpacity}
-          min={0.15}
-          max={0.85}
+          min={0.2}
+          max={1.0}
           step={0.05}
           formatValue={(v) => `${Math.round(v * 100)}%`}
           onChange={(v) => patchLyric({ subLineOpacity: v }, true)}

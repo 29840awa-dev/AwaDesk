@@ -51,6 +51,10 @@ public sealed class WidgetWindow : Form, IIpcTarget
     private bool _islandAllowMouseInput;
     private bool _locked;
     private bool _isDragging;
+    private int _dragStartCursorX;
+    private int _dragStartCursorY;
+    private int _dragStartWinX;
+    private int _dragStartWinY;
     private int _dragPinnedTop;
     private int _dragPinnedHeight;
     private readonly object _hitboxLock = new();
@@ -382,26 +386,54 @@ public sealed class WidgetWindow : Form, IIpcTarget
     {
         bool altHeld = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
         bool canDrag = !_locked || (AllowAltDrag && (_altInteractive || altHeld));
-        if (_hwnd == IntPtr.Zero || !canDrag) return;
-        try
-        {
-            _isDragging = true;
-            _dragPinnedTop = Top;
-            _dragPinnedHeight = Height;
-            NativeMethods.ReleaseCapture();
-            NativeMethods.SendMessage(_hwnd, NativeMethods.WM_NCLBUTTONDOWN, new IntPtr(NativeMethods.HTCAPTION), IntPtr.Zero);
-            if (IsDynamicIsland && Top != _dragPinnedTop)
-            {
-                Top = _dragPinnedTop;
-            }
-            BoundsMoved?.Invoke(WidgetId, Left, Top);
-        }
-        catch { }
-        finally
+        if (_hwnd == IntPtr.Zero || IsDisposed || !canDrag) return;
+
+        bool leftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0;
+        if (!leftDown || !NativeMethods.GetCursorPos(out var pt)) return;
+
+        _dragStartCursorX = pt.X;
+        _dragStartCursorY = pt.Y;
+        _dragStartWinX = Left;
+        _dragStartWinY = Top;
+        _dragPinnedTop = Top;
+        _dragPinnedHeight = Height;
+        _isDragging = true;
+        ApplyWindowStyles();
+    }
+
+    internal void UpdateActiveDrag(NativeMethods.POINT cursorPt, bool leftButtonDown)
+    {
+        if (!_isDragging) return;
+        if (_hwnd == IntPtr.Zero || IsDisposed)
         {
             _isDragging = false;
-            ApplyWindowStyles();
+            return;
         }
+
+        if (leftButtonDown)
+        {
+            int nextX = _dragStartWinX + (cursorPt.X - _dragStartCursorX);
+            int nextY = IsDynamicIsland
+                ? _dragPinnedTop
+                : (_dragStartWinY + (cursorPt.Y - _dragStartCursorY));
+
+            if (nextX != Left || nextY != Top)
+            {
+                NativeMethods.SetWindowPos(
+                    _hwnd,
+                    IntPtr.Zero,
+                    nextX,
+                    nextY,
+                    0,
+                    0,
+                    NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
+            }
+            return;
+        }
+
+        _isDragging = false;
+        ApplyWindowStyles();
+        BoundsMoved?.Invoke(WidgetId, Left, Top);
     }
 
     public ScreenRect? TryGetScreenRectThreadSafe()

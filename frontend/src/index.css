@@ -15,7 +15,7 @@
 @property --lyric-sub {
   syntax: '<color>';
   inherits: true;
-  initial-value: rgba(255, 255, 255, 0.7);
+  initial-value: rgba(255, 255, 255, 0.96);
 }
 
 @property --lyric-shadow {
@@ -51,7 +51,7 @@ body,
   background: transparent;
   --lyric-active: rgba(255, 255, 255, 1);
   --lyric-dim: rgba(255, 255, 255, 0.42);
-  --lyric-sub: rgba(255, 255, 255, 0.72);
+  --lyric-sub: rgba(255, 255, 255, 0.96);
   --lyric-shadow: rgba(0, 0, 0, 0.8);
   --lyric-shadow-y: 2px;
   --lyric-shadow-blur: 6px;
@@ -67,7 +67,7 @@ body,
 .lyric-root.theme-light-text {
   --lyric-active: rgba(255, 255, 255, 1);
   --lyric-dim: rgba(255, 255, 255, 0.42);
-  --lyric-sub: rgba(255, 255, 255, 0.74);
+  --lyric-sub: rgba(255, 255, 255, 0.96);
   --lyric-shadow: rgba(0, 0, 0, 0.82);
   --lyric-shadow-y: 2px;
   --lyric-shadow-blur: 6px;
@@ -77,7 +77,7 @@ body,
 .lyric-root.theme-dark-text {
   --lyric-active: rgba(20, 24, 34, 1);
   --lyric-dim: rgba(20, 24, 34, 0.36);
-  --lyric-sub: rgba(20, 24, 34, 0.64);
+  --lyric-sub: rgba(20, 24, 34, 0.92);
   --lyric-shadow: rgba(255, 255, 255, 0.94);
   --lyric-shadow-y: 1px;
   --lyric-shadow-blur: 5px;
@@ -184,8 +184,21 @@ body,
   margin-top: 4px;
   line-height: 1.35;
   color: var(--lyric-sub);
-  font-weight: 400;
+  font-weight: 500;
   transition: color 300ms ease, opacity 760ms ease;
+}
+
+.lyric-roma-text {
+  margin-top: 3px;
+  line-height: 1.32;
+  color: var(--lyric-sub);
+  font-weight: 500;
+  letter-spacing: 0.015em;
+  transition: color 300ms ease, opacity 760ms ease;
+}
+
+.lyric-roma-text + .lyric-sub-text {
+  margin-top: 2px;
 }
 
 .interlude-dots-wrap {

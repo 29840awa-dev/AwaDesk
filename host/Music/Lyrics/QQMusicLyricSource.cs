@@ -34,8 +34,8 @@ public sealed class QQMusicLyricSource : ILyricSource
                             ?? await SearchLegacyCgiAsync(query, title, author, targetDurationMs, cancellationToken);
             if (candidate is null) return null;
 
-            // Try QQ PlayLyricInfo first (supports QRC verbatim + LRC + translation)
-            var (qrcText, lrcText, transText) = await FetchPlayLyricInfoAsync(candidate.Value.SongId, candidate.Value.SongMid, cancellationToken);
+            // Try QQ PlayLyricInfo first (supports QRC verbatim + LRC + translation + romanization)
+            var (qrcText, lrcText, transText, romaText) = await FetchPlayLyricInfoAsync(candidate.Value.SongId, candidate.Value.SongMid, cancellationToken);
 
             if (string.IsNullOrWhiteSpace(qrcText) && string.IsNullOrWhiteSpace(lrcText))
             {
@@ -47,19 +47,19 @@ public sealed class QQMusicLyricSource : ILyricSource
 
             if (!string.IsNullOrWhiteSpace(qrcText))
             {
-                lines = LyricParser.ParseQrc(qrcText, transText);
+                lines = LyricParser.ParseQrc(qrcText, transText, romaText);
                 if (lines.Count > 0)
                 {
                     isVerbatim = true;
                 }
                 else
                 {
-                    lines = LyricParser.ParseLrc(lrcText ?? "", transText);
+                    lines = LyricParser.ParseLrc(lrcText ?? "", transText, romaText);
                 }
             }
             else
             {
-                lines = LyricParser.ParseLrc(lrcText ?? "", transText);
+                lines = LyricParser.ParseLrc(lrcText ?? "", transText, romaText);
             }
 
             string coverUrl = string.IsNullOrWhiteSpace(candidate.Value.AlbumMid)
@@ -188,8 +188,10 @@ public sealed class QQMusicLyricSource : ILyricSource
         QQCandidate? best = null;
         double bestRank = double.NegativeInfinity;
 
+        int idx = 0;
         foreach (var song in listEl.EnumerateArray())
         {
+            int curIdx = idx++;
             string mid = song.TryGetProperty("mid", out var midEl) ? (midEl.GetString() ?? "")
                 : (song.TryGetProperty("songmid", out var smEl) ? (smEl.GetString() ?? "") : "");
             long id = song.TryGetProperty("id", out var idEl) && idEl.TryGetInt64(out long iv) ? iv
@@ -200,9 +202,20 @@ public sealed class QQMusicLyricSource : ILyricSource
                 : (song.TryGetProperty("songname", out var snEl) ? (snEl.GetString() ?? "") : "");
             string sArtist = ExtractSingers(song);
             double score = LyricParser.ScoreCandidate(title, author, sName, sArtist);
+            int durMs = song.TryGetProperty("interval", out var ivEl) && ivEl.TryGetInt32(out int secs) ? secs * 1000 : 0;
+
+            if (score < 0.42 &&
+                curIdx < 3 &&
+                LyricParser.IsCrossScriptArtist(title, sName) &&
+                !LyricParser.HasUnrequestedVersionTag(title, sName) &&
+                targetDurationMs is > 30_000 &&
+                durMs > 0 &&
+                Math.Abs(durMs - targetDurationMs.Value) <= 5_000)
+            {
+                score = 0.55;
+            }
             if (score < 0.42) continue;
 
-            int durMs = song.TryGetProperty("interval", out var ivEl) && ivEl.TryGetInt32(out int secs) ? secs * 1000 : 0;
             double rank = score + LyricParser.ComputeDurationAdjustment(durMs, targetDurationMs);
 
             if (best is null || rank > bestRank)
@@ -227,7 +240,7 @@ public sealed class QQMusicLyricSource : ILyricSource
         return best;
     }
 
-    private static async Task<(string? Qrc, string? Lrc, string? Trans)> FetchPlayLyricInfoAsync(long songId, string songMid, CancellationToken ct)
+    private static async Task<(string? Qrc, string? Lrc, string? Trans, string? Roma)> FetchPlayLyricInfoAsync(long songId, string songMid, CancellationToken ct)
     {
         try
         {
@@ -244,7 +257,7 @@ public sealed class QQMusicLyricSource : ILyricSource
                         songMID = songMid,
                         qrc = 1,
                         trans = 1,
-                        roma = 0,
+                        roma = 1,
                         crypt = 0,
                         lrc_t = 0,
                         qrc_t = 0,
@@ -259,28 +272,33 @@ public sealed class QQMusicLyricSource : ILyricSource
             string bodyJson = JsonSerializer.Serialize(reqObj);
             using var content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
             using var resp = await Http.PostAsync("https://u.y.qq.com/cgi-bin/musicu.fcg", content, ct);
-            if (!resp.IsSuccessStatusCode) return (null, null, null);
+            if (!resp.IsSuccessStatusCode) return (null, null, null, null);
 
             string json = await resp.Content.ReadAsStringAsync(ct);
             using var doc = JsonDocument.Parse(json);
             if (!TryNavigate(doc.RootElement, out var dataEl, "req", "data"))
-                return (null, null, null);
+                return (null, null, null, null);
 
             string? qrc = DecodeMaybeBase64(dataEl.TryGetProperty("qrc", out var qEl) ? qEl.GetString() : null);
             string? lrc = DecodeMaybeBase64(dataEl.TryGetProperty("lyric", out var lEl) ? lEl.GetString() : null);
             string? trans = DecodeMaybeBase64(dataEl.TryGetProperty("trans", out var tEl) ? tEl.GetString() : null);
+            string? roma = DecodeMaybeBase64(dataEl.TryGetProperty("roma", out var rEl) ? rEl.GetString() : null);
 
-            // Ignore encrypted hex QRC payloads (if QQ returns crypt hex instead of plaintext XML/QRC)
+            // Ignore encrypted hex QRC/roma payloads (if QQ returns crypt hex instead of plaintext XML/QRC)
             if (!string.IsNullOrWhiteSpace(qrc) && !qrc.Contains('[') && !qrc.Contains("LyricContent", StringComparison.OrdinalIgnoreCase))
             {
                 qrc = null;
             }
+            if (!string.IsNullOrWhiteSpace(roma) && !roma.Contains('[') && !roma.Contains("LyricContent", StringComparison.OrdinalIgnoreCase))
+            {
+                roma = null;
+            }
 
-            return (qrc, lrc, trans);
+            return (qrc, lrc, trans, roma);
         }
         catch
         {
-            return (null, null, null);
+            return (null, null, null, null);
         }
     }
 

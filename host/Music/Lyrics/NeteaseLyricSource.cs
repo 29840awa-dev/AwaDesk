@@ -69,26 +69,43 @@ public sealed class NeteaseLyricSource : ILyricSource
 
             var candidates = new List<NeteaseCandidate>();
 
+            int searchIdx = 0;
             foreach (var song in songsEl.EnumerateArray())
             {
+                int curIdx = searchIdx++;
                 long id = song.TryGetProperty("id", out var idEl) && idEl.TryGetInt64(out long v) ? v : 0;
                 if (id <= 0) continue;
 
                 string sName = song.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
                 string sArtist = ExtractArtists(song);
                 double score = LyricParser.ScoreCandidate(title, author, sName, sArtist);
+                int dt = song.TryGetProperty("dt", out var dtEl) && dtEl.TryGetInt32(out int dtVal) ? dtVal : 0;
 
                 // Penalize pure-piano cover artists when the query did not ask for a piano version
-                if (!queryMentionsPiano &&
+                bool isUnrequestedPianoArtist = !queryMentionsPiano &&
                     (sArtist.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
-                     sArtist.Contains("钢琴", StringComparison.Ordinal)))
+                     sArtist.Contains("钢琴", StringComparison.Ordinal));
+                if (isUnrequestedPianoArtist)
                 {
                     score = Math.Max(0.0, score - 0.12);
                 }
 
+                // Retain top-3 duration-aligned cross-script title candidates (e.g. "Byoushinwo Kamu" -> "秒針を噛む")
+                // for downstream lyric-text cross-verification in LyricService.
+                if (score < 0.42 &&
+                    !isUnrequestedPianoArtist &&
+                    curIdx < 3 &&
+                    LyricParser.IsCrossScriptArtist(title, sName) &&
+                    !LyricParser.HasUnrequestedVersionTag(title, sName) &&
+                    targetDurationMs is > 30_000 &&
+                    dt > 0 &&
+                    Math.Abs(dt - targetDurationMs.Value) <= 5_000)
+                {
+                    score = 0.55;
+                }
+
                 if (score < 0.42) continue;
 
-                int dt = song.TryGetProperty("dt", out var dtEl) && dtEl.TryGetInt32(out int dtVal) ? dtVal : 0;
                 double rank = score + LyricParser.ComputeDurationAdjustment(dt, targetDurationMs);
 
                 string album = "";
@@ -114,6 +131,9 @@ public sealed class NeteaseLyricSource : ILyricSource
             static bool HasTranslation(LyricSearchResult? r) =>
                 r is not null && r.Lines.Any(l => !string.IsNullOrEmpty(l.Translation));
 
+            static bool HasRomanization(LyricSearchResult? r) =>
+                r is not null && r.Lines.Any(l => !string.IsNullOrEmpty(l.Romanization));
+
             static bool HasSubstantialLyrics(LyricSearchResult? r) =>
                 r is not null && r.Lines.Count >= 3;
 
@@ -129,10 +149,12 @@ public sealed class NeteaseLyricSource : ILyricSource
                 {
                     bool bestIsVerbatim = bestRes.IsVerbatim;
                     bool bestHasTrans = HasTranslation(bestRes);
+                    bool bestHasRoma = HasRomanization(bestRes);
+                    bool bestNeedsRoma = !bestHasRoma && LyricParser.ContainsKanaOrHangul(bestRes.Lines);
                     bool bestIsChinese = LyricParser.IsPredominantlyChinese(bestRes.Lines);
 
-                    // Already have optimal verbatim (with translation or native Chinese)
-                    if (bestIsVerbatim && (bestHasTrans || bestIsChinese))
+                    // Already have optimal verbatim (with translation + romanization when Kana/Hangul, or native Chinese)
+                    if (bestIsVerbatim && (bestIsChinese || (bestHasTrans && !bestNeedsRoma)))
                         break;
 
                     bool sameVersion = bestCand is not null &&
@@ -143,13 +165,13 @@ public sealed class NeteaseLyricSource : ILyricSource
                     bool rankClose = bestCand is not null && (bestCand.Rank - cand.Rank) <= 0.12;
                     if (bestIsVerbatim)
                     {
-                        // Only probe further to find a translation for a close-ranked foreign verbatim track
+                        // Only probe further to find missing translation or romanization for a close-ranked foreign verbatim track
                         if (!rankClose) continue;
                     }
                     else
                     {
-                        // Non-verbatim: probe if close-ranked for translation, or allow verbatim upgrade
-                        if (bestHasTrans && !rankClose) continue;
+                        // Non-verbatim: probe if close-ranked for translation/romanization, or allow verbatim upgrade
+                        if (bestHasTrans && !bestNeedsRoma && !rankClose) continue;
                     }
                 }
 
@@ -168,6 +190,8 @@ public sealed class NeteaseLyricSource : ILyricSource
                 bool curHasLyrics = HasSubstantialLyrics(res);
                 bool prevHasTrans = HasTranslation(bestRes);
                 bool curHasTrans = HasTranslation(res);
+                bool prevHasRoma = HasRomanization(bestRes);
+                bool curHasRoma = HasRomanization(res);
                 bool prevVerbatim = bestRes.IsVerbatim && prevHasLyrics;
                 bool curVerbatim = res.IsVerbatim && curHasLyrics;
 
@@ -176,10 +200,12 @@ public sealed class NeteaseLyricSource : ILyricSource
                     bestRes = res;
                     bestCand = cand;
                 }
-                else if (prevVerbatim && !prevHasTrans && curHasLyrics && curHasTrans)
+                else if (prevVerbatim && curHasLyrics &&
+                         ((!prevHasTrans && curHasTrans) || (!prevHasRoma && curHasRoma)))
                 {
-                    // Preserve verbatim timing while grafting translation from the close-ranked peer
-                    var grafted = LyricParser.TryGraftTranslations(bestRes.Lines, res.Lines, out _, out _);
+                    // Preserve verbatim timing while grafting missing translation/romanization from the close-ranked peer
+                    var grafted = LyricParser.TryGraftTranslations(bestRes.Lines, res.Lines, out _, out _)
+                                  ?? LyricParser.TryGraftTranslationsBySequence(bestRes.Lines, res.Lines, out _, out _);
                     if (grafted is not null)
                     {
                         bestRes = bestRes with { Lines = grafted };
@@ -187,10 +213,19 @@ public sealed class NeteaseLyricSource : ILyricSource
                 }
                 else if (curHasLyrics && prevHasLyrics)
                 {
-                    int curTier = (curVerbatim ? 2 : 0) + (curHasTrans ? 1 : 0);
-                    int prevTier = (prevVerbatim ? 2 : 0) + (prevHasTrans ? 1 : 0);
+                    int curTier = (curVerbatim ? 4 : 0) + (curHasTrans ? 2 : 0) + (curHasRoma ? 1 : 0);
+                    int prevTier = (prevVerbatim ? 4 : 0) + (prevHasTrans ? 2 : 0) + (prevHasRoma ? 1 : 0);
                     if (curTier > prevTier)
                     {
+                        if ((prevHasTrans && !curHasTrans) || (prevHasRoma && !curHasRoma))
+                        {
+                            var grafted = LyricParser.TryGraftTranslations(res.Lines, bestRes.Lines, out _, out _)
+                                          ?? LyricParser.TryGraftTranslationsBySequence(res.Lines, bestRes.Lines, out _, out _);
+                            if (grafted is not null)
+                            {
+                                res = res with { Lines = grafted };
+                            }
+                        }
                         bestRes = res;
                         bestCand = cand;
                     }
@@ -211,8 +246,16 @@ public sealed class NeteaseLyricSource : ILyricSource
         NeteaseCandidate secondary,
         int? targetDurationMs)
     {
-        if (secondary.Score < 0.65 || secondary.Score < primary.Score - 0.15)
+        bool crossScriptSameSong =
+            primary.Score >= 0.55 &&
+            secondary.Score >= 0.55 &&
+            LyricParser.ComputeTextSimilarity(primary.Title, secondary.Title) >= 0.90;
+
+        if (!crossScriptSameSong &&
+            (secondary.Score < 0.65 || secondary.Score < primary.Score - 0.15))
+        {
             return false;
+        }
 
         if (LyricParser.HasUnrequestedVersionTag(queryTitle, secondary.Title) &&
             !LyricParser.HasUnrequestedVersionTag(queryTitle, primary.Title))
@@ -238,7 +281,7 @@ public sealed class NeteaseLyricSource : ILyricSource
     {
         try
         {
-            string lyricUrl = $"https://music.163.com/api/song/lyric?id={cand.Id}&lv=-1&kv=-1&tv=-1&yv=-1&ytv=-1&yrv=-1";
+            string lyricUrl = $"https://music.163.com/api/song/lyric?id={cand.Id}&lv=-1&kv=-1&tv=-1&yv=-1&ytv=-1&rv=-1&yrv=-1";
             using var lyricResp = await Http.GetAsync(lyricUrl, cancellationToken);
             if (!lyricResp.IsSuccessStatusCode) return null;
 
@@ -252,37 +295,40 @@ public sealed class NeteaseLyricSource : ILyricSource
             string? ytlrc = GetNestedString(root, "ytlrc", "lyric");
             string? tlyric = GetNestedString(root, "tlyric", "lyric");
             string? translation = !string.IsNullOrWhiteSpace(ytlrc) ? ytlrc : tlyric;
+            string? yromalrc = GetNestedString(root, "yromalrc", "lyric");
+            string? romalrc = GetNestedString(root, "romalrc", "lyric");
+            string? romanization = !string.IsNullOrWhiteSpace(yromalrc) ? yromalrc : romalrc;
 
             List<LyricLine> lines;
             bool isVerbatim = false;
 
             if (!string.IsNullOrWhiteSpace(yrc))
             {
-                lines = LyricParser.ParseYrc(yrc, translation);
+                lines = LyricParser.ParseYrc(yrc, translation, romanization);
                 if (lines.Count > 0)
                 {
                     isVerbatim = true;
                 }
                 else
                 {
-                    lines = LyricParser.ParseLrc(lrc ?? "", translation);
+                    lines = LyricParser.ParseLrc(lrc ?? "", translation, romanization);
                 }
             }
             else if (!string.IsNullOrWhiteSpace(klyric))
             {
-                lines = LyricParser.ParseYrc(klyric, translation);
+                lines = LyricParser.ParseYrc(klyric, translation, romanization);
                 if (lines.Count > 0)
                 {
                     isVerbatim = true;
                 }
                 else
                 {
-                    lines = LyricParser.ParseLrc(lrc ?? "", translation);
+                    lines = LyricParser.ParseLrc(lrc ?? "", translation, romanization);
                 }
             }
             else
             {
-                lines = LyricParser.ParseLrc(lrc ?? "", translation);
+                lines = LyricParser.ParseLrc(lrc ?? "", translation, romanization);
             }
 
             return new LyricSearchResult(

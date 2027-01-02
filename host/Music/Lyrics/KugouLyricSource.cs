@@ -230,6 +230,14 @@ public sealed class KugouLyricSource : ILyricSource
                 {
                     score = 0.78;
                 }
+                if (score < 0.42 &&
+                    LyricParser.IsCrossScriptArtist(title, song) &&
+                    !LyricParser.HasUnrequestedVersionTag(title, song) &&
+                    (!string.IsNullOrWhiteSpace(hash) ||
+                     (durationMs is > 30_000 && dur > 0 && Math.Abs(dur - durationMs.Value) <= 5_000)))
+                {
+                    score = 0.55;
+                }
                 if (score < 0.42) continue;
 
                 results.Add(new KugouLyricCandidate(id, accessKey, song, singer, dur, krcType, kgScore, score));
@@ -292,8 +300,10 @@ public sealed class KugouLyricSource : ILyricSource
 
             KugouSongMeta? best = null;
             double bestRank = double.NegativeInfinity;
+            int idx = 0;
             foreach (var item in infoEl.EnumerateArray())
             {
+                int curIdx = idx++;
                 string hash = ReadStringProp(item, "hash");
                 if (string.IsNullOrWhiteSpace(hash)) continue;
 
@@ -303,6 +313,16 @@ public sealed class KugouLyricSource : ILyricSource
                 int durSec = ReadIntProp(item, "duration");
                 int durMs = durSec * 1000;
                 double score = LyricParser.ScoreCandidate(title, author, song, singer);
+                if (score < 0.45 &&
+                    curIdx < 3 &&
+                    LyricParser.IsCrossScriptArtist(title, song) &&
+                    !LyricParser.HasUnrequestedVersionTag(title, song) &&
+                    targetDurationMs is > 30_000 &&
+                    durMs > 0 &&
+                    Math.Abs(durMs - targetDurationMs.Value) <= 5_000)
+                {
+                    score = 0.55;
+                }
                 if (score < 0.45) continue;
 
                 double rank = score + LyricParser.ComputeDurationAdjustment(durMs, targetDurationMs);

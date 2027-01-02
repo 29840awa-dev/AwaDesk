@@ -33,13 +33,14 @@ public sealed class LyricStyleConfig
     public bool ScaleEffectEnabled { get; set; } = true;
     public bool CurrentLyricEnhanced { get; set; } = true;
     public bool ShowTranslation { get; set; } = true;
+    public string SubLineMode { get; set; } = "translation"; // off, translation, romanization, both
     public bool ShowTitleWhenNoLyric { get; set; } = true;
     public bool HideOnPause { get; set; } = false;
     public double TopFadeRange { get; set; } = 16;
     public double BottomFadeRange { get; set; } = 16;
     public double LyricBaseOpacity { get; set; } = 0.5;
     public double SubLineFontSize { get; set; } = 0.62;
-    public double SubLineOpacity { get; set; } = 0.45;
+    public double SubLineOpacity { get; set; } = 0.78;
     public string ColorMode { get; set; } = "auto";      // auto, white, dark, custom
     public string CustomColor { get; set; } = "rgba(255, 255, 255, 1)";
     public string CustomShadowColor { get; set; } = "rgba(0, 0, 0, 0.78)";
@@ -104,6 +105,14 @@ public sealed class AppConfig
         Music ??= new MusicConfig();
         General ??= new GeneralConfig();
         Island ??= new IslandConfig();
+
+        string normSubMode = Lyric.SubLineMode?.Trim().ToLowerInvariant() ?? "";
+        Lyric.SubLineMode = normSubMode switch
+        {
+            "off" or "translation" or "romanization" or "both" => normSubMode,
+            _ => Lyric.ShowTranslation ? "translation" : "off"
+        };
+        Lyric.ShowTranslation = !string.Equals(Lyric.SubLineMode, "off", StringComparison.OrdinalIgnoreCase);
 
         string? normalizedCardStyle = General.CardStyle?.Trim();
         General.CardStyle = normalizedCardStyle?.ToLowerInvariant() switch
@@ -290,6 +299,14 @@ public sealed class ConfigStore
     {
         AppConfig? parsed = element.Deserialize<AppConfig>(JsonOptions);
         if (parsed is null) return;
+        if (parsed.Lyric is not null &&
+            element.ValueKind == JsonValueKind.Object &&
+            element.TryGetProperty("lyric", out var lyricEl) &&
+            lyricEl.ValueKind == JsonValueKind.Object &&
+            !lyricEl.TryGetProperty("subLineMode", out _))
+        {
+            parsed.Lyric.SubLineMode = parsed.Lyric.ShowTranslation ? "translation" : "off";
+        }
         parsed.EnsureDefaults();
 
         AppConfig snapshot;
@@ -313,6 +330,11 @@ public sealed class ConfigStore
                 var cfg = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
                 if (cfg is not null)
                 {
+                    if (cfg.Lyric is not null &&
+                        !json.Contains("\"subLineMode\"", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cfg.Lyric.SubLineMode = cfg.Lyric.ShowTranslation ? "translation" : "off";
+                    }
                     bool migrated = MigrateIfNeeded(cfg);
                     cfg.EnsureDefaults();
                     if (migrated)

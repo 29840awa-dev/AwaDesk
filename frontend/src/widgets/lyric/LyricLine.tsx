@@ -225,6 +225,21 @@ export const LyricLineItem = React.memo(
             : 'center center';
 
       const subFontSizePx = Math.max(11, Math.round(fontSizePx * styleConfig.subLineFontSize));
+      const effectiveSubMode =
+        styleConfig.subLineMode ?? (styleConfig.showTranslation ? 'translation' : 'off');
+      const romaText = line.romanization?.trim() || null;
+      const transText = line.translation?.trim() || null;
+
+      const showRoma =
+        (effectiveSubMode === 'romanization' || effectiveSubMode === 'both') && Boolean(romaText);
+      const showTrans =
+        (effectiveSubMode === 'translation' && Boolean(transText)) ||
+        (effectiveSubMode === 'both' && Boolean(transText)) ||
+        (effectiveSubMode === 'romanization' && !romaText && Boolean(transText));
+
+      const activeSubOpacity = Math.min(1, Math.max(0.35, styleConfig.subLineOpacity + 0.2));
+      const inactiveSubOpacity = Math.min(0.95, Math.max(0.28, styleConfig.subLineOpacity * 0.85));
+      const subOpacity = isFullActive ? activeSubOpacity : inactiveSubOpacity;
 
       return (
         <div
@@ -261,15 +276,27 @@ export const LyricLineItem = React.memo(
             )}
           </div>
 
-          {styleConfig.showTranslation && line.translation && (
+          {showRoma && (
+            <div
+              className="lyric-roma-text"
+              style={{
+                fontSize: `${subFontSizePx}px`,
+                opacity: subOpacity,
+              }}
+            >
+              {romaText}
+            </div>
+          )}
+
+          {showTrans && (
             <div
               className="lyric-sub-text"
               style={{
                 fontSize: `${subFontSizePx}px`,
-                opacity: isFullActive ? 0.86 : Math.max(0.32, styleConfig.subLineOpacity + 0.12),
+                opacity: subOpacity,
               }}
             >
-              {line.translation}
+              {transText}
             </div>
           )}
         </div>

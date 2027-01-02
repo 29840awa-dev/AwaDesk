@@ -842,9 +842,13 @@ public sealed class AppController : IDisposable
         blurItem.Click += (_, _) => _configStore.Update(c => c.Lyric.BlurEffectEnabled = !c.Lyric.BlurEffectEnabled);
         menu.Items.Add(blurItem);
 
-        var transItem = new Wf.ToolStripMenuItem("显示双语翻译") { Checked = cfg.Lyric.ShowTranslation };
-        transItem.Click += (_, _) => _configStore.Update(c => c.Lyric.ShowTranslation = !c.Lyric.ShowTranslation);
-        menu.Items.Add(transItem);
+        var subLineMenu = new Wf.ToolStripMenuItem("副歌词显示");
+        string curSubMode = cfg.Lyric.SubLineMode ?? (cfg.Lyric.ShowTranslation ? "translation" : "off");
+        AddSubLineModeItem(subLineMenu, "关闭", "off", curSubMode);
+        AddSubLineModeItem(subLineMenu, "仅中文翻译", "translation", curSubMode);
+        AddSubLineModeItem(subLineMenu, "仅音译（罗马音）", "romanization", curSubMode);
+        AddSubLineModeItem(subLineMenu, "翻译 + 音译", "both", curSubMode);
+        menu.Items.Add(subLineMenu);
 
         menu.Items.Add(new Wf.ToolStripSeparator());
 
@@ -910,6 +914,20 @@ public sealed class AppController : IDisposable
             Checked = string.Equals(currentMode, mode, StringComparison.OrdinalIgnoreCase)
         };
         item.Click += (_, _) => _configStore.Update(c => c.Lyric.ColorMode = mode);
+        parent.DropDownItems.Add(item);
+    }
+
+    private void AddSubLineModeItem(Wf.ToolStripMenuItem parent, string label, string mode, string currentMode)
+    {
+        var item = new Wf.ToolStripMenuItem(label)
+        {
+            Checked = string.Equals(currentMode, mode, StringComparison.OrdinalIgnoreCase)
+        };
+        item.Click += (_, _) => _configStore.Update(c =>
+        {
+            c.Lyric.SubLineMode = mode;
+            c.Lyric.ShowTranslation = !string.Equals(mode, "off", StringComparison.OrdinalIgnoreCase);
+        });
         parent.DropDownItems.Add(item);
     }
 

@@ -22,6 +22,7 @@ export interface LyricStyleConfig {
   scaleEffectEnabled: boolean;
   currentLyricEnhanced: boolean;
   showTranslation: boolean;
+  subLineMode?: 'off' | 'translation' | 'romanization' | 'both';
   showTitleWhenNoLyric: boolean;
   hideOnPause: boolean;
   topFadeRange: number;
@@ -131,6 +132,7 @@ export interface LyricLine {
   text: string;
   translation: string | null;
   words: LyricWord[] | null;
+  romanization?: string | null;
 }
 
 export interface LyricDocument {

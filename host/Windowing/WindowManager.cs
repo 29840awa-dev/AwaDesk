@@ -472,10 +472,23 @@ public sealed class WindowManager : IDisposable
         }
 
         bool altHeld = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
+        bool leftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0;
         bool hasCursor = NativeMethods.GetCursorPos(out var pt);
 
         foreach (var win in _windows.Values)
         {
+            if (win.IsDragging)
+            {
+                if (hasCursor)
+                {
+                    win.UpdateActiveDrag(pt, leftDown);
+                }
+                else if (!leftDown)
+                {
+                    win.UpdateActiveDrag(default, false);
+                }
+            }
+
             bool isScreenFullscreen = cfg.General.AutoHideOnFullscreen && IsWindowOnFullscreenMonitor(win);
             bool forceHidden = win.HideWithTopCards
                 ? (cfg.General.TopCardsHidden || isScreenFullscreen)

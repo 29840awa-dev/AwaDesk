@@ -24,13 +24,14 @@ const DEFAULT_LYRIC_STYLE: LyricStyleConfig = {
   scaleEffectEnabled: true,
   currentLyricEnhanced: true,
   showTranslation: true,
+  subLineMode: 'translation',
   showTitleWhenNoLyric: true,
   hideOnPause: false,
   topFadeRange: 16,
   bottomFadeRange: 16,
   lyricBaseOpacity: 0.5,
   subLineFontSize: 0.62,
-  subLineOpacity: 0.45,
+  subLineOpacity: 0.78,
   colorMode: 'auto',
   customColor: 'rgba(255, 255, 255, 1)',
   customShadowColor: 'rgba(0, 0, 0, 0.78)',
@@ -411,7 +412,14 @@ export const LyricWidget: React.FC = () => {
 
   useLayoutEffect(() => {
     recomputeTargetScroll();
-  }, [recomputeTargetScroll, interludeAfterIndex, fontSizePx, styleCfg.showTranslation]);
+  }, [
+    recomputeTargetScroll,
+    interludeAfterIndex,
+    fontSizePx,
+    styleCfg.showTranslation,
+    styleCfg.subLineMode,
+    styleCfg.subLineFontSize,
+  ]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -454,7 +462,7 @@ export const LyricWidget: React.FC = () => {
     if (styleCfg.colorMode === 'custom') {
       customVars['--lyric-active'] = styleCfg.customColor;
       customVars['--lyric-dim'] = `color-mix(in srgb, ${styleCfg.customColor} 42%, transparent)`;
-      customVars['--lyric-sub'] = `color-mix(in srgb, ${styleCfg.customColor} 72%, transparent)`;
+      customVars['--lyric-sub'] = `color-mix(in srgb, ${styleCfg.customColor} 94%, transparent)`;
       customVars['--lyric-shadow'] = styleCfg.customShadowColor;
     }
     return customVars as React.CSSProperties;

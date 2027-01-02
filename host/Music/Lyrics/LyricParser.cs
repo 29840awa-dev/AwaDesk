@@ -79,7 +79,10 @@ public static partial class LyricParser
         RegexOptions.IgnoreCase)]
     private static partial Regex WatermarkRegex();
 
-    public static List<LyricLine> ParseYrc(string yrcContent, string? translationLrc = null)
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex MultiWhitespaceRegex();
+
+    public static List<LyricLine> ParseYrc(string yrcContent, string? translationLrc = null, string? romanizationContent = null)
     {
         var lines = new List<LyricLine>();
         if (string.IsNullOrWhiteSpace(yrcContent)) return lines;
@@ -126,10 +129,11 @@ public static partial class LyricParser
         ApplyOffset(lines, offsetMs);
         lines.Sort((a, b) => a.StartMs.CompareTo(b.StartMs));
         AttachTranslations(lines, translationLrc);
+        AttachRomanizations(lines, romanizationContent);
         return FilterCreditLines(lines);
     }
 
-    public static List<LyricLine> ParseQrc(string qrcContent, string? translationLrc = null)
+    public static List<LyricLine> ParseQrc(string qrcContent, string? translationLrc = null, string? romanizationContent = null)
     {
         var lines = new List<LyricLine>();
         if (string.IsNullOrWhiteSpace(qrcContent)) return lines;
@@ -188,6 +192,7 @@ public static partial class LyricParser
         ApplyOffset(lines, offsetMs);
         lines.Sort((a, b) => a.StartMs.CompareTo(b.StartMs));
         AttachTranslations(lines, translationLrc);
+        AttachRomanizations(lines, romanizationContent);
         return FilterCreditLines(lines);
     }
 
@@ -197,6 +202,7 @@ public static partial class LyricParser
         if (string.IsNullOrWhiteSpace(krcContent)) return lines;
 
         List<string>? krcTranslations = null;
+        List<string>? krcRomanizations = null;
         var rawLines = krcContent.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
         int offsetMs = ExtractOffsetMs(rawLines);
 
@@ -208,7 +214,7 @@ public static partial class LyricParser
             var langMatch = KrcLanguageTagRegex().Match(trimmed);
             if (langMatch.Success)
             {
-                krcTranslations = TryParseKrcLanguageTranslations(langMatch.Groups[1].Value);
+                (krcTranslations, krcRomanizations) = TryParseKrcLanguageTracks(langMatch.Groups[1].Value);
                 continue;
             }
 
@@ -251,7 +257,7 @@ public static partial class LyricParser
             lines.Add(new LyricLine(lineStart, lineEnd, fullText, null, words.Count > 0 ? words : null));
         }
 
-        // Attach KRC embedded bilingual translations BEFORE credit filtering so row indices stay aligned
+        // Attach KRC embedded bilingual translations & romanizations BEFORE credit filtering so row indices stay aligned
         if (krcTranslations is not null && krcTranslations.Count > 0)
         {
             int count = Math.Min(lines.Count, krcTranslations.Count);
@@ -262,6 +268,20 @@ public static partial class LyricParser
                     !string.Equals(trans, lines[i].Text, StringComparison.OrdinalIgnoreCase))
                 {
                     lines[i] = lines[i] with { Translation = trans };
+                }
+            }
+        }
+
+        if (krcRomanizations is not null && krcRomanizations.Count > 0)
+        {
+            int count = Math.Min(lines.Count, krcRomanizations.Count);
+            for (int i = 0; i < count; i++)
+            {
+                string roma = NormalizeInlineSpaces(krcRomanizations[i]);
+                if (!string.IsNullOrWhiteSpace(roma) &&
+                    !string.Equals(roma, lines[i].Text, StringComparison.OrdinalIgnoreCase))
+                {
+                    lines[i] = lines[i] with { Romanization = roma };
                 }
             }
         }
@@ -318,8 +338,11 @@ public static partial class LyricParser
         }
     }
 
-    private static List<string>? TryParseKrcLanguageTranslations(string base64Json)
+    private static (List<string>? Translations, List<string>? Romanizations) TryParseKrcLanguageTracks(string base64Json)
     {
+        List<string>? translations = null;
+        List<string>? romanizations = null;
+
         try
         {
             byte[] bytes = Convert.FromBase64String(base64Json);
@@ -328,7 +351,7 @@ public static partial class LyricParser
             if (!doc.RootElement.TryGetProperty("content", out var contentArr) ||
                 contentArr.ValueKind != JsonValueKind.Array)
             {
-                return null;
+                return (null, null);
             }
 
             // In KRC language JSON: type == 1 is line translation, type == 0 is romanization/pinyin
@@ -336,7 +359,7 @@ public static partial class LyricParser
             {
                 if (!item.TryGetProperty("type", out var typeEl) ||
                     !typeEl.TryGetInt32(out int langType) ||
-                    langType != 1)
+                    (langType != 1 && langType != 0))
                 {
                     continue;
                 }
@@ -347,36 +370,77 @@ public static partial class LyricParser
                     continue;
                 }
 
-                var result = new List<string>();
-                foreach (var row in lcArr.EnumerateArray())
+                if (langType == 1 && translations is null)
                 {
-                    if (row.ValueKind == JsonValueKind.Array)
+                    var result = new List<string>();
+                    foreach (var row in lcArr.EnumerateArray())
                     {
-                        var sb = new StringBuilder();
-                        foreach (var seg in row.EnumerateArray())
+                        if (row.ValueKind == JsonValueKind.Array)
                         {
-                            if (seg.ValueKind == JsonValueKind.String)
+                            var sb = new StringBuilder();
+                            foreach (var seg in row.EnumerateArray())
                             {
-                                sb.Append(seg.GetString());
+                                if (seg.ValueKind == JsonValueKind.String)
+                                {
+                                    sb.Append(seg.GetString());
+                                }
                             }
+                            result.Add(sb.ToString());
                         }
-                        result.Add(sb.ToString());
+                        else if (row.ValueKind == JsonValueKind.String)
+                        {
+                            result.Add(row.GetString() ?? "");
+                        }
+                        else
+                        {
+                            result.Add("");
+                        }
                     }
-                    else if (row.ValueKind == JsonValueKind.String)
-                    {
-                        result.Add(row.GetString() ?? "");
-                    }
-                    else
-                    {
-                        result.Add("");
-                    }
+                    translations = result;
                 }
-                return result;
+                else if (langType == 0 && romanizations is null)
+                {
+                    var result = new List<string>();
+                    foreach (var row in lcArr.EnumerateArray())
+                    {
+                        if (row.ValueKind == JsonValueKind.Array)
+                        {
+                            var parts = new List<string>();
+                            foreach (var seg in row.EnumerateArray())
+                            {
+                                if (seg.ValueKind == JsonValueKind.String)
+                                {
+                                    string? s = seg.GetString();
+                                    if (!string.IsNullOrWhiteSpace(s))
+                                    {
+                                        parts.Add(s.Trim());
+                                    }
+                                }
+                            }
+                            result.Add(NormalizeInlineSpaces(string.Join(" ", parts)));
+                        }
+                        else if (row.ValueKind == JsonValueKind.String)
+                        {
+                            result.Add(NormalizeInlineSpaces(row.GetString() ?? ""));
+                        }
+                        else
+                        {
+                            result.Add("");
+                        }
+                    }
+                    romanizations = result;
+                }
             }
         }
         catch { }
 
-        return null;
+        return (translations, romanizations);
+    }
+
+    private static string NormalizeInlineSpaces(string? input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return "";
+        return MultiWhitespaceRegex().Replace(input.Trim(), " ");
     }
 
     public static int EstimateLrcLineEndMs(int startMs, int? nextStartMs, string text)
@@ -395,7 +459,7 @@ public static partial class LyricParser
         return Math.Max(startMs + 200, nextStart);
     }
 
-    public static List<LyricLine> ParseLrc(string lrcContent, string? translationLrc = null)
+    public static List<LyricLine> ParseLrc(string lrcContent, string? translationLrc = null, string? romanizationContent = null)
     {
         var rawEntries = ParseLrcRawEntries(lrcContent);
         if (rawEntries.Count == 0) return new List<LyricLine>();
@@ -411,6 +475,7 @@ public static partial class LyricParser
         }
 
         AttachTranslations(lines, translationLrc);
+        AttachRomanizations(lines, romanizationContent);
         return FilterCreditLines(lines);
     }
 
@@ -631,6 +696,187 @@ public static partial class LyricParser
         }
     }
 
+    private static List<(int StartMs, string Text)> ParseRomanizationEntries(string? content)
+    {
+        var entries = new List<(int StartMs, string Text)>();
+        if (string.IsNullOrWhiteSpace(content)) return entries;
+
+        string decoded = WebUtility.HtmlDecode(content);
+        int attrIdx = decoded.IndexOf("LyricContent=\"", StringComparison.OrdinalIgnoreCase);
+        if (attrIdx >= 0)
+        {
+            int start = attrIdx + "LyricContent=\"".Length;
+            int end = decoded.LastIndexOf('"');
+            if (end > start)
+            {
+                decoded = decoded[start..end];
+            }
+        }
+
+        var rawLines = decoded.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+        int offsetMs = ExtractOffsetMs(rawLines);
+
+        foreach (string raw in rawLines)
+        {
+            string trimmed = raw.Trim();
+            if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('{') || LrcMetaTagRegex().IsMatch(trimmed))
+                continue;
+
+            // 1. NetEase yromalrc ([lineStart,lineDur](wStart,wDur,0)text) or QQ QRC roma ([lineStart,lineDur]text(wStart,wDur))
+            var lineMatch = YrcLineRegex().Match(trimmed);
+            if (lineMatch.Success &&
+                int.TryParse(lineMatch.Groups[1].Value, out int lineStart))
+            {
+                string body = lineMatch.Groups[3].Value;
+                var tokens = new List<string>();
+
+                var yrcMatches = YrcWordRegex().Matches(body);
+                if (yrcMatches.Count > 0)
+                {
+                    foreach (Match wm in yrcMatches)
+                    {
+                        string wText = wm.Groups[3].Value;
+                        if (wText.Length > 0) tokens.Add(wText);
+                    }
+                }
+                else
+                {
+                    var qrcMatches = QrcWordRegex().Matches(body);
+                    if (qrcMatches.Count > 0)
+                    {
+                        foreach (Match wm in qrcMatches)
+                        {
+                            string wText = wm.Groups[1].Value;
+                            if (wText.Length > 0) tokens.Add(wText);
+                        }
+                    }
+                    else if (!string.IsNullOrWhiteSpace(body))
+                    {
+                        tokens.Add(body);
+                    }
+                }
+
+                string text = JoinRomanizationTokens(tokens);
+                if (!string.IsNullOrWhiteSpace(text) && text != "//")
+                {
+                    entries.Add((Math.Max(0, lineStart - offsetMs), text));
+                }
+                continue;
+            }
+
+            // 2. Standard LRC ([mm:ss.xx]text)
+            var matches = LrcTimestampRegex().Matches(trimmed);
+            if (matches.Count == 0) continue;
+
+            string lrcText = NormalizeInlineSpaces(LrcTimestampRegex().Replace(trimmed, ""));
+            if (string.IsNullOrWhiteSpace(lrcText) || lrcText == "//")
+                continue;
+
+            foreach (Match m in matches)
+            {
+                if (!int.TryParse(m.Groups[1].Value, out int min) ||
+                    !int.TryParse(m.Groups[2].Value, out int sec))
+                    continue;
+
+                int ms = 0;
+                if (m.Groups[3].Success)
+                {
+                    string frac = m.Groups[3].Value;
+                    if (frac.Length == 1) ms = int.Parse(frac, CultureInfo.InvariantCulture) * 100;
+                    else if (frac.Length == 2) ms = int.Parse(frac, CultureInfo.InvariantCulture) * 10;
+                    else ms = int.Parse(frac[..3], CultureInfo.InvariantCulture);
+                }
+
+                int totalMs = Math.Max(0, min * 60_000 + sec * 1000 + ms - offsetMs);
+                entries.Add((totalMs, lrcText));
+            }
+        }
+
+        entries.Sort((a, b) => a.StartMs.CompareTo(b.StartMs));
+        return entries;
+    }
+
+    private static string JoinRomanizationTokens(List<string> tokens)
+    {
+        if (tokens.Count == 0) return "";
+        bool hasAnySpace = false;
+        foreach (string tok in tokens)
+        {
+            for (int i = 0; i < tok.Length; i++)
+            {
+                if (char.IsWhiteSpace(tok[i]))
+                {
+                    hasAnySpace = true;
+                    break;
+                }
+            }
+            if (hasAnySpace) break;
+        }
+
+        if (hasAnySpace || tokens.Count == 1)
+        {
+            return NormalizeInlineSpaces(string.Concat(tokens));
+        }
+
+        var nonEmpty = new List<string>(tokens.Count);
+        foreach (string tok in tokens)
+        {
+            string t = tok.Trim();
+            if (t.Length > 0) nonEmpty.Add(t);
+        }
+        return NormalizeInlineSpaces(string.Join(" ", nonEmpty));
+    }
+
+    private static void AttachRomanizations(List<LyricLine> lines, string? romaContent)
+    {
+        if (lines.Count == 0 || string.IsNullOrWhiteSpace(romaContent)) return;
+
+        var romaEntries = ParseRomanizationEntries(romaContent);
+        if (romaEntries.Count == 0) return;
+
+        for (int i = 0; i < lines.Count; i++)
+        {
+            int targetMs = lines[i].StartMs;
+            int bestDiff = int.MaxValue;
+            string? bestRoma = null;
+
+            foreach (var r in romaEntries)
+            {
+                int diff = Math.Abs(r.StartMs - targetMs);
+                if (diff < bestDiff)
+                {
+                    bestDiff = diff;
+                    bestRoma = r.Text;
+                }
+                else if (r.StartMs > targetMs + 400)
+                {
+                    break;
+                }
+            }
+
+            if (bestRoma is not null && bestDiff <= 400 &&
+                !string.Equals(bestRoma, lines[i].Text, StringComparison.OrdinalIgnoreCase))
+            {
+                lines[i] = lines[i] with { Romanization = bestRoma };
+            }
+        }
+    }
+
+    public static bool ContainsKanaOrHangul(IReadOnlyList<LyricLine> lines)
+    {
+        foreach (var line in lines)
+        {
+            string t = line.Text;
+            for (int i = 0; i < t.Length; i++)
+            {
+                char c = t[i];
+                if ((c >= '\u3040' && c <= '\u30FF') || (c >= '\uAC00' && c <= '\uD7AF'))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     public static double ScoreCandidate(string queryTitle, string queryArtist, string candTitle, string candArtist)
     {
         string qt = Normalize(queryTitle);
@@ -707,6 +953,64 @@ public static partial class LyricParser
         string nb = Normalize(b);
         if (string.IsNullOrEmpty(na) || string.IsNullOrEmpty(nb)) return 0.0;
         return Similarity(na, nb);
+    }
+
+    public static bool IsCrossScriptArtist(string? queryArtist, string? candArtist)
+    {
+        if (string.IsNullOrWhiteSpace(queryArtist) || string.IsNullOrWhiteSpace(candArtist))
+            return false;
+
+        static (bool hasLatin, bool hasEastAsian) AnalyzeScript(string s)
+        {
+            bool hasLatin = false;
+            bool hasEastAsian = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                {
+                    hasLatin = true;
+                }
+                else if ((c >= '\u4E00' && c <= '\u9FFF') ||
+                         (c >= '\u3040' && c <= '\u30FF') ||
+                         (c >= '\uAC00' && c <= '\uD7AF'))
+                {
+                    hasEastAsian = true;
+                }
+
+                if (hasLatin && hasEastAsian) break;
+            }
+            return (hasLatin, hasEastAsian);
+        }
+
+        var (qLatin, qEastAsian) = AnalyzeScript(queryArtist);
+        var (cLatin, cEastAsian) = AnalyzeScript(candArtist);
+
+        return (qLatin && !qEastAsian && cEastAsian) ||
+               (cLatin && !cEastAsian && qEastAsian);
+    }
+
+    public static bool AreSameSongLyrics(IReadOnlyList<LyricLine> a, IReadOnlyList<LyricLine> b)
+    {
+        if (a is null || b is null || a.Count < 6 || b.Count < 6)
+            return false;
+
+        int minCount = Math.Min(a.Count, b.Count);
+        if (AlignLinesBySequence(a, b, out _, out _, out _, out int matchedCount) &&
+            matchedCount >= 6 &&
+            (double)matchedCount / minCount >= 0.50)
+        {
+            return true;
+        }
+
+        if (AlignLinesBySequence(b, a, out _, out _, out _, out int reverseMatchedCount) &&
+            reverseMatchedCount >= 6 &&
+            (double)reverseMatchedCount / minCount >= 0.50)
+        {
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -787,11 +1091,27 @@ public static partial class LyricParser
             int dj = matchedDonorIdx[i];
             if (dj >= 0)
             {
+                bool changed = false;
                 string? trans = donorLines[dj].Translation?.Trim();
-                if (!string.IsNullOrWhiteSpace(trans) &&
+                if (string.IsNullOrWhiteSpace(line.Translation) &&
+                    !string.IsNullOrWhiteSpace(trans) &&
                     !string.Equals(trans, line.Text, StringComparison.OrdinalIgnoreCase))
                 {
                     line = line with { Translation = trans };
+                    changed = true;
+                }
+
+                string? roma = donorLines[dj].Romanization?.Trim();
+                if (string.IsNullOrWhiteSpace(line.Romanization) &&
+                    !string.IsNullOrWhiteSpace(roma) &&
+                    !string.Equals(roma, line.Text, StringComparison.OrdinalIgnoreCase))
+                {
+                    line = line with { Romanization = roma };
+                    changed = true;
+                }
+
+                if (changed)
+                {
                     graftedCount++;
                 }
             }
@@ -985,31 +1305,72 @@ public static partial class LyricParser
             int spanCount = matchedDonorCount[i];
             if (dj >= 0 && spanCount > 0)
             {
-                string? trans;
-                if (spanCount == 2 && dj + 1 < donorLines.Count)
+                bool changed = false;
+
+                if (string.IsNullOrWhiteSpace(line.Translation))
                 {
-                    string? t1 = donorLines[dj].Translation?.Trim();
-                    string? t2 = donorLines[dj + 1].Translation?.Trim();
-                    if (!string.IsNullOrWhiteSpace(t1) && !string.IsNullOrWhiteSpace(t2))
+                    string? trans;
+                    if (spanCount == 2 && dj + 1 < donorLines.Count)
                     {
-                        trans = string.Equals(t1, t2, StringComparison.OrdinalIgnoreCase)
-                            ? t1
-                            : $"{t1} {t2}";
+                        string? t1 = donorLines[dj].Translation?.Trim();
+                        string? t2 = donorLines[dj + 1].Translation?.Trim();
+                        if (!string.IsNullOrWhiteSpace(t1) && !string.IsNullOrWhiteSpace(t2))
+                        {
+                            trans = string.Equals(t1, t2, StringComparison.OrdinalIgnoreCase)
+                                ? t1
+                                : $"{t1} {t2}";
+                        }
+                        else
+                        {
+                            trans = !string.IsNullOrWhiteSpace(t1) ? t1 : t2;
+                        }
                     }
                     else
                     {
-                        trans = !string.IsNullOrWhiteSpace(t1) ? t1 : t2;
+                        trans = donorLines[dj].Translation?.Trim();
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(trans) &&
+                        !string.Equals(trans, line.Text, StringComparison.OrdinalIgnoreCase))
+                    {
+                        line = line with { Translation = trans };
+                        changed = true;
                     }
                 }
-                else
+
+                if (string.IsNullOrWhiteSpace(line.Romanization))
                 {
-                    trans = donorLines[dj].Translation?.Trim();
+                    string? roma;
+                    if (spanCount == 2 && dj + 1 < donorLines.Count)
+                    {
+                        string? r1 = donorLines[dj].Romanization?.Trim();
+                        string? r2 = donorLines[dj + 1].Romanization?.Trim();
+                        if (!string.IsNullOrWhiteSpace(r1) && !string.IsNullOrWhiteSpace(r2))
+                        {
+                            roma = string.Equals(r1, r2, StringComparison.OrdinalIgnoreCase)
+                                ? r1
+                                : $"{r1} {r2}";
+                        }
+                        else
+                        {
+                            roma = !string.IsNullOrWhiteSpace(r1) ? r1 : r2;
+                        }
+                    }
+                    else
+                    {
+                        roma = donorLines[dj].Romanization?.Trim();
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(roma) &&
+                        !string.Equals(roma, line.Text, StringComparison.OrdinalIgnoreCase))
+                    {
+                        line = line with { Romanization = roma };
+                        changed = true;
+                    }
                 }
 
-                if (!string.IsNullOrWhiteSpace(trans) &&
-                    !string.Equals(trans, line.Text, StringComparison.OrdinalIgnoreCase))
+                if (changed)
                 {
-                    line = line with { Translation = trans };
                     graftedCount++;
                 }
             }

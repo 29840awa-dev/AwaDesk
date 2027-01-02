@@ -8,19 +8,25 @@ namespace AwaDesk.Sensors;
 public sealed record LuminancePayload(string Theme, double Luminance, string Mode);
 
 /// <summary>
-/// Samples 7 points in the lyric window's transparent top/bottom fade & side margins on a background thread.
-/// Uses median perceived luminance (0.299R + 0.587G + 0.114B) + hysteresis (162 / 122, initial 148) to prevent flicker.
+/// Samples 9 points just outside the lyric window's outer edges on a background thread.
+/// Uses median perceived luminance (0.299R + 0.587G + 0.114B), EMA smoothing,
+/// hysteresis (165 / 115, initial 148), 3-sample confirmation debounce, and unlock freeze to prevent flicker.
 /// </summary>
 public sealed class ScreenLuminanceSensor : ISensorPlugin
 {
+    private const int RequiredConfirmCount = 3;
+
     private readonly ConfigStore _configStore;
     private readonly Func<ScreenRect?> _lyricRectProvider;
     private string? _lastEmittedTheme;
     private string? _lastMode;
     private double _lastLuminance = -1;
+    private double _smoothedLum = -1;
+    private string? _pendingTheme;
+    private int _pendingConfirmCount;
 
     public string Topic => "sensor:luminance";
-    public TimeSpan Interval => TimeSpan.FromMilliseconds(400);
+    public TimeSpan Interval => TimeSpan.FromMilliseconds(600);
     public bool IsSticky => true;
 
     public ScreenLuminanceSensor(ConfigStore configStore, Func<ScreenRect?> lyricRectProvider)
@@ -35,6 +41,10 @@ public sealed class ScreenLuminanceSensor : ISensorPlugin
     {
         _lastEmittedTheme = null;
         _lastMode = null;
+        _lastLuminance = -1;
+        _smoothedLum = -1;
+        _pendingTheme = null;
+        _pendingConfirmCount = 0;
     }
 
     public object? Sample()
@@ -45,28 +55,99 @@ public sealed class ScreenLuminanceSensor : ISensorPlugin
 
         if (mode == "white")
         {
+            _smoothedLum = -1;
+            _pendingTheme = null;
+            _pendingConfirmCount = 0;
             desiredTheme = "light-text";
         }
         else if (mode == "dark")
         {
+            _smoothedLum = -1;
+            _pendingTheme = null;
+            _pendingConfirmCount = 0;
             desiredTheme = "dark-text";
         }
         else if (mode == "custom")
         {
+            _smoothedLum = -1;
+            _pendingTheme = null;
+            _pendingConfirmCount = 0;
             desiredTheme = "custom";
         }
         else
         {
-            lum = SampleBackgroundLuminance();
-            if (lum < 0) return null;
-            _lastLuminance = lum;
-
-            if (_lastEmittedTheme == "dark-text")
-                desiredTheme = lum <= 122.0 ? "light-text" : "dark-text";
-            else if (_lastEmittedTheme == "light-text")
-                desiredTheme = lum >= 162.0 ? "dark-text" : "light-text";
+            bool isUnlocked = _configStore.Current.Widgets.TryGetValue("lyric", out var wc) && !wc.Locked;
+            if (isUnlocked && _lastEmittedTheme is "dark-text" or "light-text")
+            {
+                _pendingTheme = null;
+                _pendingConfirmCount = 0;
+                if (string.Equals(_lastMode, mode, StringComparison.Ordinal))
+                {
+                    return null;
+                }
+                desiredTheme = _lastEmittedTheme;
+            }
             else
-                desiredTheme = lum >= 148.0 ? "dark-text" : "light-text";
+            {
+                double rawLum = SampleBackgroundLuminance();
+                if (rawLum < 0) return null;
+
+                _smoothedLum = _smoothedLum < 0
+                    ? rawLum
+                    : (_smoothedLum * 0.60 + rawLum * 0.40);
+                lum = _smoothedLum;
+                _lastLuminance = lum;
+
+                if (_lastEmittedTheme is not ("dark-text" or "light-text") ||
+                    !string.Equals(_lastMode, mode, StringComparison.Ordinal))
+                {
+                    desiredTheme = lum >= 148.0 ? "dark-text" : "light-text";
+                    _pendingTheme = null;
+                    _pendingConfirmCount = 0;
+                }
+                else
+                {
+                    string? candidateTheme = null;
+                    if (_lastEmittedTheme == "dark-text" && lum <= 115.0)
+                    {
+                        candidateTheme = "light-text";
+                    }
+                    else if (_lastEmittedTheme == "light-text" && lum >= 165.0)
+                    {
+                        candidateTheme = "dark-text";
+                    }
+
+                    if (candidateTheme is not null)
+                    {
+                        if (string.Equals(_pendingTheme, candidateTheme, StringComparison.Ordinal))
+                        {
+                            _pendingConfirmCount++;
+                        }
+                        else
+                        {
+                            _pendingTheme = candidateTheme;
+                            _pendingConfirmCount = 1;
+                        }
+
+                        if (_pendingConfirmCount >= RequiredConfirmCount)
+                        {
+                            desiredTheme = candidateTheme;
+                            _pendingTheme = null;
+                            _pendingConfirmCount = 0;
+                        }
+                        else
+                        {
+                            desiredTheme = _lastEmittedTheme;
+                        }
+                    }
+                    else
+                    {
+                        _pendingTheme = null;
+                        _pendingConfirmCount = 0;
+                        desiredTheme = _lastEmittedTheme;
+                    }
+                }
+            }
         }
 
         if (string.Equals(_lastEmittedTheme, desiredTheme, StringComparison.Ordinal) &&
@@ -84,7 +165,7 @@ public sealed class ScreenLuminanceSensor : ISensorPlugin
     {
         int screenW = NativeMethods.GetSystemMetrics(0);
         int screenH = NativeMethods.GetSystemMetrics(1);
-        if (screenW <= 0 || screenH <= 0) return -1;
+        if (screenW <= 5 || screenH <= 5) return -1;
 
         var rectOpt = _lyricRectProvider();
         ScreenRect rect;
@@ -107,18 +188,27 @@ public sealed class ScreenLuminanceSensor : ISensorPlugin
         int w = Math.Max(60, rect.Width);
         int h = Math.Max(60, rect.Height);
 
+        int maxX = screenW - 3;
+        int maxY = screenH - 3;
+        int topY = Math.Clamp(rect.Top - 10, 2, maxY);
+        int bottomY = Math.Clamp(rect.Bottom + 10, 2, maxY);
+        int leftX = Math.Clamp(rect.Left - 10, 2, maxX);
+        int rightX = Math.Clamp(rect.Right + 10, 2, maxX);
+
         int[,] pts =
         {
-            { rect.Left + 20, rect.Top + 36 },
-            { rect.Left + w / 2, rect.Top + 24 },
-            { rect.Right - 20, rect.Top + 36 },
-            { rect.Left + 14, rect.Top + (int)(h * 0.38) },
-            { rect.Right - 14, rect.Top + (int)(h * 0.38) },
-            { rect.Left + 20, rect.Bottom - 36 },
-            { rect.Right - 20, rect.Bottom - 36 }
+            { rect.Left + 24, topY },
+            { rect.Left + w / 2, topY },
+            { rect.Right - 24, topY },
+            { leftX, rect.Top + (int)(h * 0.28) },
+            { leftX, rect.Top + (int)(h * 0.52) },
+            { rightX, rect.Top + (int)(h * 0.28) },
+            { rightX, rect.Top + (int)(h * 0.52) },
+            { rect.Left + 24, bottomY },
+            { rect.Right - 24, bottomY }
         };
 
-        var samples = new List<double>(7);
+        var samples = new List<double>(9);
         IntPtr hdc = NativeMethods.GetDC(IntPtr.Zero);
         if (hdc == IntPtr.Zero) return -1;
 
@@ -126,8 +216,8 @@ public sealed class ScreenLuminanceSensor : ISensorPlugin
         {
             for (int i = 0; i < pts.GetLength(0); i++)
             {
-                int x = Math.Clamp(pts[i, 0], 0, screenW - 1);
-                int y = Math.Clamp(pts[i, 1], 0, screenH - 1);
+                int x = Math.Clamp(pts[i, 0], 2, maxX);
+                int y = Math.Clamp(pts[i, 1], 2, maxY);
                 uint rgb = NativeMethods.GetPixel(hdc, x, y);
                 if (rgb == 0xFFFFFFFF) continue;
                 int r = (int)(rgb & 0xFF);
