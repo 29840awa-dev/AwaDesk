@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
@@ -60,6 +61,12 @@ public sealed class NeteaseLyricSource : ILyricSource
                 return null;
             }
 
+            bool queryMentionsPiano =
+                title.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+                author.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+                title.Contains("钢琴", StringComparison.Ordinal) ||
+                author.Contains("钢琴", StringComparison.Ordinal);
+
             var candidates = new List<NeteaseCandidate>();
 
             foreach (var song in songsEl.EnumerateArray())
@@ -70,6 +77,15 @@ public sealed class NeteaseLyricSource : ILyricSource
                 string sName = song.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
                 string sArtist = ExtractArtists(song);
                 double score = LyricParser.ScoreCandidate(title, author, sName, sArtist);
+
+                // Penalize pure-piano cover artists when the query did not ask for a piano version
+                if (!queryMentionsPiano &&
+                    (sArtist.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+                     sArtist.Contains("钢琴", StringComparison.Ordinal)))
+                {
+                    score = Math.Max(0.0, score - 0.12);
+                }
+
                 if (score < 0.42) continue;
 
                 int dt = song.TryGetProperty("dt", out var dtEl) && dtEl.TryGetInt32(out int dtVal) ? dtVal : 0;
@@ -95,40 +111,93 @@ public sealed class NeteaseLyricSource : ILyricSource
 
             candidates.Sort((a, b) => b.Rank.CompareTo(a.Rank));
 
-            var primaryCand = candidates[0];
-            var primaryRes = await FetchLyricForCandidateAsync(primaryCand, cancellationToken);
+            static bool HasTranslation(LyricSearchResult? r) =>
+                r is not null && r.Lines.Any(l => !string.IsNullOrEmpty(l.Translation));
 
-            // If primary candidate has verbatim YRC lyrics, return immediately
-            if (primaryRes is not null && primaryRes.IsVerbatim && primaryRes.Lines.Count >= 3)
+            static bool HasSubstantialLyrics(LyricSearchResult? r) =>
+                r is not null && r.Lines.Count >= 3;
+
+            int maxProbe = Math.Min(3, candidates.Count);
+            LyricSearchResult? bestRes = null;
+            NeteaseCandidate? bestCand = null;
+
+            for (int i = 0; i < maxProbe; i++)
             {
-                return primaryRes;
-            }
+                var cand = candidates[i];
 
-            // Otherwise, try the #2 ranked candidate when #1 lacks lyrics or lacks YRC
-            if (candidates.Count >= 2)
-            {
-                var secondaryCand = candidates[1];
-                bool primaryHasLyrics = primaryRes is not null && primaryRes.Lines.Count > 0;
-
-                if (!primaryHasLyrics)
+                if (i > 0 && bestRes is not null && HasSubstantialLyrics(bestRes))
                 {
-                    var secondaryRes = await FetchLyricForCandidateAsync(secondaryCand, cancellationToken);
-                    if (secondaryRes is not null && secondaryRes.Lines.Count > 0)
+                    bool bestIsVerbatim = bestRes.IsVerbatim;
+                    bool bestHasTrans = HasTranslation(bestRes);
+                    bool bestIsChinese = LyricParser.IsPredominantlyChinese(bestRes.Lines);
+
+                    // Already have optimal verbatim (with translation or native Chinese)
+                    if (bestIsVerbatim && (bestHasTrans || bestIsChinese))
+                        break;
+
+                    bool sameVersion = bestCand is not null &&
+                                       IsSameVersionCandidate(title, bestCand, cand, targetDurationMs);
+                    if (!sameVersion)
+                        continue;
+
+                    bool rankClose = bestCand is not null && (bestCand.Rank - cand.Rank) <= 0.12;
+                    if (bestIsVerbatim)
                     {
-                        return secondaryRes;
+                        // Only probe further to find a translation for a close-ranked foreign verbatim track
+                        if (!rankClose) continue;
+                    }
+                    else
+                    {
+                        // Non-verbatim: probe if close-ranked for translation, or allow verbatim upgrade
+                        if (bestHasTrans && !rankClose) continue;
                     }
                 }
-                else if (IsSameVersionCandidate(title, primaryCand, secondaryCand, targetDurationMs))
+
+                var res = await FetchLyricForCandidateAsync(cand, cancellationToken);
+                if (res is null || res.Lines.Count == 0)
+                    continue;
+
+                if (bestRes is null)
                 {
-                    var secondaryRes = await FetchLyricForCandidateAsync(secondaryCand, cancellationToken);
-                    if (secondaryRes is not null && secondaryRes.IsVerbatim && secondaryRes.Lines.Count >= 3)
+                    bestRes = res;
+                    bestCand = cand;
+                    continue;
+                }
+
+                bool prevHasLyrics = HasSubstantialLyrics(bestRes);
+                bool curHasLyrics = HasSubstantialLyrics(res);
+                bool prevHasTrans = HasTranslation(bestRes);
+                bool curHasTrans = HasTranslation(res);
+                bool prevVerbatim = bestRes.IsVerbatim && prevHasLyrics;
+                bool curVerbatim = res.IsVerbatim && curHasLyrics;
+
+                if (!prevHasLyrics && curHasLyrics)
+                {
+                    bestRes = res;
+                    bestCand = cand;
+                }
+                else if (prevVerbatim && !prevHasTrans && curHasLyrics && curHasTrans)
+                {
+                    // Preserve verbatim timing while grafting translation from the close-ranked peer
+                    var grafted = LyricParser.TryGraftTranslations(bestRes.Lines, res.Lines, out _, out _);
+                    if (grafted is not null)
                     {
-                        return secondaryRes;
+                        bestRes = bestRes with { Lines = grafted };
+                    }
+                }
+                else if (curHasLyrics && prevHasLyrics)
+                {
+                    int curTier = (curVerbatim ? 2 : 0) + (curHasTrans ? 1 : 0);
+                    int prevTier = (prevVerbatim ? 2 : 0) + (prevHasTrans ? 1 : 0);
+                    if (curTier > prevTier)
+                    {
+                        bestRes = res;
+                        bestCand = cand;
                     }
                 }
             }
 
-            return primaryRes;
+            return bestRes;
         }
         catch
         {

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
@@ -17,7 +18,7 @@ public sealed class LrclibLyricSource : ILyricSource
     {
         var client = new HttpClient
         {
-            Timeout = TimeSpan.FromMilliseconds(2500)
+            Timeout = TimeSpan.FromMilliseconds(6500)
         };
         client.DefaultRequestHeaders.TryAddWithoutValidation(
             "User-Agent",
@@ -50,11 +51,38 @@ public sealed class LrclibLyricSource : ILyricSource
 
             var (rawCount, candidates) = await SearchAsync(primaryUrl, title, author, targetDurationMs, cancellationToken);
 
-            // If search with artist_name returned an empty array, fall back to track_name only
-            if (rawCount == 0 && !string.IsNullOrWhiteSpace(author))
+            // When artist_name search misses (e.g. featured artist listed as "Yuna, USHER")
+            // or lacks a duration-aligned match (<= 4s), augment with full-text `q=title author`.
+            bool hasAlignedCandidate = targetDurationMs is > 30_000 &&
+                candidates.Any(c =>
+                    c.Score >= 0.65 &&
+                    c.DurationMs > 0 &&
+                    Math.Abs(c.DurationMs - targetDurationMs.Value) <= 4_000);
+
+            bool needKeywordSearch = !string.IsNullOrWhiteSpace(author) &&
+                (rawCount == 0 || (targetDurationMs is > 30_000 && !hasAlignedCandidate));
+
+            if (needKeywordSearch)
             {
-                string fallbackUrl = $"https://lrclib.net/api/search?track_name={Uri.EscapeDataString(title)}";
-                (_, candidates) = await SearchAsync(fallbackUrl, title, author, targetDurationMs, cancellationToken);
+                try
+                {
+                    string keywordUrl = $"https://lrclib.net/api/search?q={Uri.EscapeDataString($"{title} {author}")}";
+                    var (_, keywordCandidates) = await SearchAsync(keywordUrl, title, author, targetDurationMs, cancellationToken);
+                    MergeCandidates(candidates, keywordCandidates);
+                }
+                catch { }
+            }
+
+            // Preserve track_name-only fallback if primary returned empty and keyword search still yielded nothing
+            if (candidates.Count == 0 && rawCount == 0 && !string.IsNullOrWhiteSpace(author))
+            {
+                try
+                {
+                    string fallbackUrl = $"https://lrclib.net/api/search?track_name={Uri.EscapeDataString(title)}";
+                    var (_, fallbackCandidates) = await SearchAsync(fallbackUrl, title, author, targetDurationMs, cancellationToken);
+                    MergeCandidates(candidates, fallbackCandidates);
+                }
+                catch { }
             }
 
             if (candidates.Count == 0) return null;
@@ -156,6 +184,37 @@ public sealed class LrclibLyricSource : ILyricSource
         }
 
         return (rawCount, candidates);
+    }
+
+    private static void MergeCandidates(List<LrclibCandidate> target, List<LrclibCandidate> incoming)
+    {
+        if (incoming.Count == 0) return;
+
+        var indexByKey = new Dictionary<(string Track, string Artist, int DurationMs, int LyricsLen), int>(target.Count + incoming.Count);
+        for (int i = 0; i < target.Count; i++)
+        {
+            var c = target[i];
+            var key = (c.TrackName.Trim().ToLowerInvariant(), c.ArtistName.Trim().ToLowerInvariant(), c.DurationMs, c.SyncedLyrics.Length);
+            indexByKey.TryAdd(key, i);
+        }
+
+        foreach (var cand in incoming)
+        {
+            var key = (cand.TrackName.Trim().ToLowerInvariant(), cand.ArtistName.Trim().ToLowerInvariant(), cand.DurationMs, cand.SyncedLyrics.Length);
+            if (indexByKey.TryGetValue(key, out int existingIdx))
+            {
+                var cur = target[existingIdx];
+                if (cand.Rank > cur.Rank || (Math.Abs(cand.Rank - cur.Rank) < 1e-9 && cand.Score > cur.Score))
+                {
+                    target[existingIdx] = cand;
+                }
+            }
+            else
+            {
+                indexByKey[key] = target.Count;
+                target.Add(cand);
+            }
+        }
     }
 
     private static string GetStringProp(JsonElement obj, string propName)

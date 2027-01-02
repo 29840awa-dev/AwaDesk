@@ -481,6 +481,10 @@ public sealed class AppController : IDisposable
 
         menu.Items.Add(new Wf.ToolStripSeparator());
 
+        var autoLaunchKuwoItem = new Wf.ToolStripMenuItem("启动时自动打开酷我音乐") { Checked = cfg.Music.AutoLaunchKuwo };
+        autoLaunchKuwoItem.Click += (_, _) => _configStore.Update(c => c.Music.AutoLaunchKuwo = !c.Music.AutoLaunchKuwo);
+        menu.Items.Add(autoLaunchKuwoItem);
+
         var launchKuwoItem = new Wf.ToolStripMenuItem("启动酷我音乐");
         launchKuwoItem.Click += (_, _) => Task.Run(() => KuwoMusicProvider.TryAutoLaunchKuwo(cfg.Music.KuwoExePath));
         menu.Items.Add(launchKuwoItem);

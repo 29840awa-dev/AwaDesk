@@ -1,8 +1,10 @@
 using System;
+using System.Drawing;
 using System.IO;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using Windows.Media;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
 
@@ -398,12 +400,15 @@ public sealed class SmtcMusicProvider : IMusicProvider
             }
 
             bool trackChanged = !string.Equals(newKey, prevKey, StringComparison.Ordinal);
+            bool isVideoPlayback = props.PlaybackType == MediaPlaybackType.Video;
 
-            // Cache SMTC thumbnail immediately on track change (or if cover not yet populated)
+            // Cache SMTC thumbnail on track change or when Spotify refreshes MediaProperties for the same track.
+            // Reject MV/video frames (PlaybackType.Video, non-square aspect ratio, or letterboxed/pillarboxed video frames)
+            // so MusicCoordinator gracefully falls back to 1:1 HD album covers from domestic metadata sources.
             string? localCoverUrl = trackChanged ? null : existingCover;
             if (!string.IsNullOrWhiteSpace(title) &&
-                props.Thumbnail is not null &&
-                (trackChanged || string.IsNullOrWhiteSpace(existingCover)))
+                !isVideoPlayback &&
+                props.Thumbnail is not null)
             {
                 string? saved = await TryCacheThumbnailAsync(props.Thumbnail, _disposeCts.Token).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(saved))
@@ -527,6 +532,12 @@ public sealed class SmtcMusicProvider : IMusicProvider
                 byte[] bytes = new byte[loaded];
                 reader.ReadBytes(bytes);
 
+                // Reject MV/Canvas video frames (non-square aspect ratio or symmetric black-bar letterbox/pillarbox)
+                if (!IsValidAlbumCoverImage(bytes))
+                {
+                    return null;
+                }
+
                 byte[] hashBytes = SHA256.HashData(bytes);
                 string hash = Convert.ToHexString(hashBytes)[..24].ToLowerInvariant();
                 string ext = DetectImageExtension(bytes);
@@ -572,6 +583,116 @@ public sealed class SmtcMusicProvider : IMusicProvider
         }
 
         return ".jpg";
+    }
+
+    /// <summary>
+    /// Validates that an SMTC thumbnail looks like a 1:1 static album cover rather than a Spotify MV / Canvas video frame:
+    /// rejects tiny images, non-square aspect ratios (&gt;12% difference, e.g. 16:9 / 4:3 / 9:16),
+    /// and square thumbnails containing symmetric pure-black letterbox or pillarbox bars around video content.
+    /// </summary>
+    internal static bool IsValidAlbumCoverImage(byte[] data)
+    {
+        if (data is null || data.Length < 256) return false;
+
+        try
+        {
+            using var ms = new MemoryStream(data, writable: false);
+            using var bmp = new Bitmap(ms);
+
+            int w = bmp.Width;
+            int h = bmp.Height;
+            if (w < 48 || h < 48) return false;
+
+            double aspectDiff = Math.Abs(w - h) / (double)Math.Max(w, h);
+            if (aspectDiff > 0.12)
+                return false;
+
+            if (HasSymmetricBlackBars(bmp, horizontal: true) || HasSymmetricBlackBars(bmp, horizontal: false))
+                return false;
+
+            return true;
+        }
+        catch
+        {
+            // If System.Drawing cannot decode an uncommon format (e.g. WebP), do not block normal covers
+            return true;
+        }
+    }
+
+    private static bool HasSymmetricBlackBars(Bitmap bmp, bool horizontal)
+    {
+        int primary = horizontal ? bmp.Height : bmp.Width;
+        int secondary = horizontal ? bmp.Width : bmp.Height;
+        int minBar = (int)(primary * 0.14);
+        int maxBar = (int)(primary * 0.30);
+        if (minBar < 8 || maxBar <= minBar) return false;
+
+        const int sampleCount = 24;
+        int step = Math.Max(1, secondary / sampleCount);
+
+        bool IsRowOrColPureBlack(int idx)
+        {
+            int total = 0;
+            int dark = 0;
+            for (int s = 0; s < secondary; s += step)
+            {
+                Color c = horizontal ? bmp.GetPixel(s, idx) : bmp.GetPixel(idx, s);
+                total++;
+                if (c.R <= 6 && c.G <= 6 && c.B <= 6)
+                {
+                    dark++;
+                }
+            }
+            return total > 0 && (double)dark / total >= 0.96;
+        }
+
+        int leadingBar = 0;
+        for (int i = 0; i <= maxBar; i++)
+        {
+            if (IsRowOrColPureBlack(i)) leadingBar++;
+            else break;
+        }
+        if (leadingBar < minBar || leadingBar > maxBar) return false;
+
+        int trailingBar = 0;
+        for (int i = primary - 1; i >= primary - 1 - maxBar; i--)
+        {
+            if (IsRowOrColPureBlack(i)) trailingBar++;
+            else break;
+        }
+        if (trailingBar < minBar || trailingBar > maxBar) return false;
+
+        // Genuine letterboxed/pillarboxed video frames have symmetric bars on both sides
+        if (Math.Abs(leadingBar - trailingBar) > Math.Max(4, (int)(primary * 0.025)))
+            return false;
+
+        // Verify the inner region actually has non-black visual content (avoid false positives on all-black covers)
+        int innerStart = leadingBar + Math.Max(4, (int)(primary * 0.03));
+        int innerEnd = primary - trailingBar - Math.Max(4, (int)(primary * 0.03));
+        if (innerEnd <= innerStart) return false;
+
+        int innerStepP = Math.Max(1, (innerEnd - innerStart) / 12);
+        int innerTotal = 0;
+        int innerNonBlack = 0;
+        double lumaSum = 0;
+
+        for (int p = innerStart; p < innerEnd; p += innerStepP)
+        {
+            for (int s = 0; s < secondary; s += step)
+            {
+                Color c = horizontal ? bmp.GetPixel(s, p) : bmp.GetPixel(p, s);
+                double luma = 0.299 * c.R + 0.587 * c.G + 0.114 * c.B;
+                lumaSum += luma;
+                innerTotal++;
+                if (luma >= 14.0) innerNonBlack++;
+            }
+        }
+
+        if (innerTotal == 0) return false;
+        double avgLuma = lumaSum / innerTotal;
+        double nonBlackRatio = (double)innerNonBlack / innerTotal;
+
+        return avgLuma >= 18.0 && nonBlackRatio >= 0.40;
     }
 
     private static bool IsSpotifySession(GlobalSystemMediaTransportControlsSession session)

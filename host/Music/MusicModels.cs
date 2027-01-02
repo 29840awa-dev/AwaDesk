@@ -69,7 +69,7 @@ public sealed record LyricSearchResult(
 
 public sealed class LyricCacheEntry
 {
-    public const int CurrentSchemaVersion = 9;
+    public const int CurrentSchemaVersion = 13;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public string Title { get; set; } = "";

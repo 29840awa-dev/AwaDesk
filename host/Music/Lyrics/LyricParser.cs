@@ -662,6 +662,656 @@ public static partial class LyricParser
         RegexOptions.IgnoreCase)]
     private static partial Regex VersionVariantRegex();
 
+    [GeneratedRegex(
+        @"(?:\b(?:instrumental|off[\s\-]*vocal|karaoke|inst)\b\.?|伴奏|纯音乐版?|无人声)",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex InstrumentalTitleRegex();
+
+    public static bool IsInstrumentalTitle(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return false;
+        string simp = ToSimplifiedChinese(title);
+        return InstrumentalTitleRegex().IsMatch(simp);
+    }
+
+    public static bool IsPredominantlyChinese(IReadOnlyList<LyricLine> lines)
+    {
+        if (lines.Count == 0) return false;
+        int cjk = 0;
+        int letters = 0;
+        foreach (var line in lines)
+        {
+            string t = line.Text;
+            for (int i = 0; i < t.Length; i++)
+            {
+                char c = t[i];
+                if ((c >= '\u3040' && c <= '\u30FF') || (c >= '\uAC00' && c <= '\uD7AF'))
+                    return false;
+                if (c >= '\u4E00' && c <= '\u9FFF')
+                {
+                    cjk++;
+                    letters++;
+                }
+                else if (char.IsLetter(c))
+                {
+                    letters++;
+                }
+            }
+        }
+        return cjk >= 10 && letters > 0 && (double)cjk / letters >= 0.45;
+    }
+
+    public static double ComputeTextSimilarity(string a, string b)
+    {
+        string na = Normalize(a);
+        string nb = Normalize(b);
+        if (string.IsNullOrEmpty(na) || string.IsNullOrEmpty(nb)) return 0.0;
+        return Similarity(na, nb);
+    }
+
+    /// <summary>
+    /// Verifies that <paramref name="donorLines"/> represent the same song &amp; language as <paramref name="targetLines"/>
+    /// by pairing lines within <paramref name="toleranceMs"/> and checking normalized original-text similarity (&gt;= 0.50).
+    /// When at least 4 lines and 35% of target lines match, grafts donor translations onto a copy of targetLines.
+    /// </summary>
+    public static List<LyricLine>? TryGraftTranslations(
+        IReadOnlyList<LyricLine> targetLines,
+        IReadOnlyList<LyricLine> donorLines,
+        out int matchedOriginalCount,
+        out int graftedCount,
+        int toleranceMs = 800)
+    {
+        matchedOriginalCount = 0;
+        graftedCount = 0;
+
+        if (targetLines.Count < 4 || donorLines.Count == 0)
+            return null;
+
+        var donorNorm = new string[donorLines.Count];
+        for (int j = 0; j < donorLines.Count; j++)
+        {
+            donorNorm[j] = Normalize(donorLines[j].Text);
+        }
+
+        var matchedDonorIdx = new int[targetLines.Count];
+        Array.Fill(matchedDonorIdx, -1);
+
+        for (int i = 0; i < targetLines.Count; i++)
+        {
+            string tNorm = Normalize(targetLines[i].Text);
+            if (string.IsNullOrEmpty(tNorm)) continue;
+
+            int targetMs = targetLines[i].StartMs;
+            int bestJ = -1;
+            double bestSim = 0.0;
+            int bestDiff = int.MaxValue;
+
+            for (int j = 0; j < donorLines.Count; j++)
+            {
+                int diff = Math.Abs(donorLines[j].StartMs - targetMs);
+                if (diff > toleranceMs)
+                {
+                    if (donorLines[j].StartMs > targetMs + toleranceMs)
+                        break;
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(donorNorm[j])) continue;
+
+                double sim = Similarity(tNorm, donorNorm[j]);
+                if (sim < 0.50) continue;
+
+                if (sim > bestSim + 0.05 || (Math.Abs(sim - bestSim) <= 0.05 && diff < bestDiff))
+                {
+                    bestSim = sim;
+                    bestDiff = diff;
+                    bestJ = j;
+                }
+            }
+
+            if (bestJ >= 0)
+            {
+                matchedOriginalCount++;
+                matchedDonorIdx[i] = bestJ;
+            }
+        }
+
+        double coverage = (double)matchedOriginalCount / targetLines.Count;
+        if (matchedOriginalCount < 4 || coverage < 0.35)
+            return null;
+
+        var result = new List<LyricLine>(targetLines.Count);
+        for (int i = 0; i < targetLines.Count; i++)
+        {
+            var line = targetLines[i];
+            int dj = matchedDonorIdx[i];
+            if (dj >= 0)
+            {
+                string? trans = donorLines[dj].Translation?.Trim();
+                if (!string.IsNullOrWhiteSpace(trans) &&
+                    !string.Equals(trans, line.Text, StringComparison.OrdinalIgnoreCase))
+                {
+                    line = line with { Translation = trans };
+                    graftedCount++;
+                }
+            }
+            result.Add(line);
+        }
+
+        return graftedCount > 0 ? result : null;
+    }
+
+    private static bool AlignLinesBySequence(
+        IReadOnlyList<LyricLine> targetLines,
+        IReadOnlyList<LyricLine> donorLines,
+        out int[] matchedDonorIdx,
+        out int[] matchedDonorCount,
+        out double[] matchedSim,
+        out int matchedCount)
+    {
+        matchedDonorIdx = Array.Empty<int>();
+        matchedDonorCount = Array.Empty<int>();
+        matchedSim = Array.Empty<double>();
+        matchedCount = 0;
+
+        int n = targetLines.Count;
+        int m = donorLines.Count;
+        if (n < 6 || m == 0 || n > 300 || m > 300)
+            return false;
+
+        var targetNorm = new string[n];
+        for (int i = 0; i < n; i++)
+            targetNorm[i] = Normalize(targetLines[i].Text);
+
+        var donorNorm = new string[m];
+        for (int j = 0; j < m; j++)
+            donorNorm[j] = Normalize(donorLines[j].Text);
+
+        const double MatchMinSim = 0.65;
+        const double MergeMinSim = 0.72;
+        const double MergeMinLenRatio = 0.70;
+        const double MergeBonus = 0.08;
+        const int MergeMaxGapMs = 4_000;
+        const double GapPenalty = -0.04;
+
+        var dp = new double[n + 1, m + 1];
+        // 1 = 1-to-1 match (i-1, j-1), 2 = skip target i (i-1, j), 3 = skip donor j (i, j-1), 4 = 1-to-2 merge (i-1, j-2)
+        var trace = new byte[n + 1, m + 1];
+
+        for (int i = 1; i <= n; i++)
+        {
+            dp[i, 0] = i * GapPenalty;
+            trace[i, 0] = 2;
+        }
+        for (int j = 1; j <= m; j++)
+        {
+            dp[0, j] = j * GapPenalty;
+            trace[0, j] = 3;
+        }
+
+        for (int i = 1; i <= n; i++)
+        {
+            string tn = targetNorm[i - 1];
+            bool hasTn = tn.Length > 0;
+
+            for (int j = 1; j <= m; j++)
+            {
+                double best = dp[i - 1, j] + GapPenalty;
+                byte dir = 2;
+
+                double left = dp[i, j - 1] + GapPenalty;
+                if (left > best)
+                {
+                    best = left;
+                    dir = 3;
+                }
+
+                if (hasTn)
+                {
+                    string dn = donorNorm[j - 1];
+                    if (dn.Length > 0)
+                    {
+                        double sim = Similarity(tn, dn);
+                        if (sim >= MatchMinSim)
+                        {
+                            double diag = dp[i - 1, j - 1] + sim;
+                            // Prefer diagonal match on ties to prevent cross-section jumps
+                            if (diag >= best - 1e-9)
+                            {
+                                best = diag;
+                                dir = 1;
+                            }
+                        }
+                    }
+
+                    // 1-to-2 transition: target line i-1 matches adjacent donor lines (j-2, j-1)
+                    if (j >= 2 && donorLines[j - 1].StartMs - donorLines[j - 2].EndMs <= MergeMaxGapMs)
+                    {
+                        string d1 = donorNorm[j - 2];
+                        string d2 = donorNorm[j - 1];
+                        if (d1.Length > 0 && d2.Length > 0 &&
+                            tn.Length > d1.Length && tn.Length > d2.Length)
+                        {
+                            string combinedNorm = d1 + d2;
+                            int maxLen = Math.Max(tn.Length, combinedNorm.Length);
+                            double lenRatio2 = Math.Min(tn.Length, combinedNorm.Length) / (double)maxLen;
+                            if (lenRatio2 >= MergeMinLenRatio)
+                            {
+                                double sim2 = Similarity(tn, combinedNorm);
+                                if (sim2 >= MergeMinSim)
+                                {
+                                    double diag2 = dp[i - 1, j - 2] + sim2 + MergeBonus;
+                                    if (diag2 >= best - 1e-9)
+                                    {
+                                        best = diag2;
+                                        dir = 4;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                dp[i, j] = best;
+                trace[i, j] = dir;
+            }
+        }
+
+        matchedDonorIdx = new int[n];
+        matchedDonorCount = new int[n];
+        matchedSim = new double[n];
+        Array.Fill(matchedDonorIdx, -1);
+
+        int ci = n;
+        int cj = m;
+        while (ci > 0 || cj > 0)
+        {
+            byte dir = trace[ci, cj];
+            if (dir == 1)
+            {
+                matchedDonorIdx[ci - 1] = cj - 1;
+                matchedDonorCount[ci - 1] = 1;
+                matchedSim[ci - 1] = Similarity(targetNorm[ci - 1], donorNorm[cj - 1]);
+                matchedCount++;
+                ci--;
+                cj--;
+            }
+            else if (dir == 4)
+            {
+                matchedDonorIdx[ci - 1] = cj - 2;
+                matchedDonorCount[ci - 1] = 2;
+                matchedSim[ci - 1] = Similarity(targetNorm[ci - 1], donorNorm[cj - 2] + donorNorm[cj - 1]);
+                matchedCount++;
+                ci -= 1;
+                cj -= 2;
+            }
+            else if (dir == 2)
+            {
+                ci--;
+            }
+            else
+            {
+                cj--;
+            }
+        }
+
+        return matchedCount > 0;
+    }
+
+    /// <summary>
+    /// Cross-duration translation grafting using monotonic DP sequence alignment (ignores absolute timestamp offset).
+    /// Supports both 1-to-1 and 1-to-2 merged donor alignments. Strictly preserves targetLines' StartMs, EndMs, Text, and Words.
+    /// </summary>
+    public static List<LyricLine>? TryGraftTranslationsBySequence(
+        IReadOnlyList<LyricLine> targetLines,
+        IReadOnlyList<LyricLine> donorLines,
+        out int matchedOriginalCount,
+        out int graftedCount)
+    {
+        matchedOriginalCount = 0;
+        graftedCount = 0;
+
+        if (!AlignLinesBySequence(targetLines, donorLines, out var matchedDonorIdx, out var matchedDonorCount, out _, out matchedOriginalCount))
+            return null;
+
+        if (matchedOriginalCount < 6 || (double)matchedOriginalCount / targetLines.Count < 0.45)
+            return null;
+
+        var result = new List<LyricLine>(targetLines.Count);
+        for (int i = 0; i < targetLines.Count; i++)
+        {
+            var line = targetLines[i];
+            int dj = matchedDonorIdx[i];
+            int spanCount = matchedDonorCount[i];
+            if (dj >= 0 && spanCount > 0)
+            {
+                string? trans;
+                if (spanCount == 2 && dj + 1 < donorLines.Count)
+                {
+                    string? t1 = donorLines[dj].Translation?.Trim();
+                    string? t2 = donorLines[dj + 1].Translation?.Trim();
+                    if (!string.IsNullOrWhiteSpace(t1) && !string.IsNullOrWhiteSpace(t2))
+                    {
+                        trans = string.Equals(t1, t2, StringComparison.OrdinalIgnoreCase)
+                            ? t1
+                            : $"{t1} {t2}";
+                    }
+                    else
+                    {
+                        trans = !string.IsNullOrWhiteSpace(t1) ? t1 : t2;
+                    }
+                }
+                else
+                {
+                    trans = donorLines[dj].Translation?.Trim();
+                }
+
+                if (!string.IsNullOrWhiteSpace(trans) &&
+                    !string.Equals(trans, line.Text, StringComparison.OrdinalIgnoreCase))
+                {
+                    line = line with { Translation = trans };
+                    graftedCount++;
+                }
+            }
+            result.Add(line);
+        }
+
+        return graftedCount > 0 ? result : null;
+    }
+
+    /// <summary>
+    /// Cross-duration verbatim word-timing grafting using monotonic DP sequence alignment (1-to-1 and 1-to-2)
+    /// with tempo-ratio safety guard (rejects sped-up/slowed masters whose median inter-line tempo ratio falls outside [0.92, 1.08]).
+    /// Preserves any existing Translation on targetLines.
+    /// </summary>
+    public static List<LyricLine>? TryGraftVerbatimBySequence(
+        IReadOnlyList<LyricLine> targetLines,
+        IReadOnlyList<LyricLine> donorLines,
+        out int matchedOriginalCount,
+        out int verbatimCount)
+    {
+        matchedOriginalCount = 0;
+        verbatimCount = 0;
+
+        if (!AlignLinesBySequence(targetLines, donorLines, out var matchedDonorIdx, out var matchedDonorCount, out var matchedSim, out matchedOriginalCount))
+            return null;
+
+        if (matchedOriginalCount < 6 || (double)matchedOriginalCount / targetLines.Count < 0.50)
+            return null;
+
+        // Tempo consistency guard across adjacent matched line pairs (uses first donor line StartMs for 1-to-2 pairs)
+        var tempoRatios = new List<double>();
+        int prevI = -1;
+        int prevDj = -1;
+        for (int i = 0; i < targetLines.Count; i++)
+        {
+            int dj = matchedDonorIdx[i];
+            if (dj < 0) continue;
+
+            if (prevI >= 0)
+            {
+                int donorSpan = donorLines[dj].StartMs - donorLines[prevDj].StartMs;
+                int targetSpan = targetLines[i].StartMs - targetLines[prevI].StartMs;
+                if (donorSpan >= 2000 && targetSpan >= 2000)
+                {
+                    tempoRatios.Add(targetSpan / (double)donorSpan);
+                }
+            }
+
+            prevI = i;
+            prevDj = dj;
+        }
+
+        if (tempoRatios.Count < 4)
+            return null;
+
+        tempoRatios.Sort();
+        int mid = tempoRatios.Count / 2;
+        double medianTempoRatio = (tempoRatios.Count % 2 == 1)
+            ? tempoRatios[mid]
+            : (tempoRatios[mid - 1] + tempoRatios[mid]) * 0.5;
+
+        if (medianTempoRatio < 0.92 || medianTempoRatio > 1.08)
+            return null;
+
+        var result = new List<LyricLine>(targetLines.Count);
+        for (int i = 0; i < targetLines.Count; i++)
+        {
+            var targetLine = targetLines[i];
+            int dj = matchedDonorIdx[i];
+            int spanCount = matchedDonorCount[i];
+
+            if (dj < 0 || spanCount == 0 || matchedSim[i] < 0.78)
+            {
+                result.Add(targetLine);
+                continue;
+            }
+
+            IReadOnlyList<LyricWord> donorWords;
+            string donorDisplayText;
+            int donorLineStartMs = donorLines[dj].StartMs;
+
+            if (spanCount == 2)
+            {
+                if (dj + 1 >= donorLines.Count ||
+                    donorLines[dj].Words is not { Count: > 0 } w1 ||
+                    donorLines[dj + 1].Words is not { Count: > 0 } w2)
+                {
+                    result.Add(targetLine);
+                    continue;
+                }
+
+                string text1 = donorLines[dj].Text.Trim();
+                string text2 = donorLines[dj + 1].Text.Trim();
+                donorDisplayText = NeedsAsciiSpaceBetween(text1, text2)
+                    ? $"{text1} {text2}"
+                    : text1 + text2;
+
+                string tNorm = Normalize(targetLine.Text);
+                string dNorm = Normalize(donorDisplayText);
+                int maxNormLen = Math.Max(tNorm.Length, dNorm.Length);
+                if (maxNormLen == 0 || (double)Math.Min(tNorm.Length, dNorm.Length) / maxNormLen < 0.75)
+                {
+                    result.Add(targetLine);
+                    continue;
+                }
+
+                var merged = new List<LyricWord>(w1.Count + w2.Count);
+                for (int k = 0; k < w1.Count; k++) merged.Add(w1[k]);
+
+                if (NeedsAsciiSpaceBetween(merged[^1].Text, w2[0].Text))
+                {
+                    merged[^1] = merged[^1] with { Text = merged[^1].Text + " " };
+                }
+
+                for (int k = 0; k < w2.Count; k++) merged.Add(w2[k]);
+                donorWords = merged;
+            }
+            else
+            {
+                if (donorLines[dj].Words is not { Count: > 0 } singleWords)
+                {
+                    result.Add(targetLine);
+                    continue;
+                }
+
+                donorDisplayText = donorLines[dj].Text;
+                string tNorm = Normalize(targetLine.Text);
+                string dNorm = Normalize(donorDisplayText);
+                int maxNormLen = Math.Max(tNorm.Length, dNorm.Length);
+                if (maxNormLen == 0 || (double)Math.Min(tNorm.Length, dNorm.Length) / maxNormLen < 0.75)
+                {
+                    // Reject half-line / split-line substring matches so verbatim grafting never eats part of targetLine.Text
+                    result.Add(targetLine);
+                    continue;
+                }
+
+                donorWords = singleWords;
+            }
+
+            int donorFirstStart = donorWords[0].StartMs;
+            int donorLastEnd = donorFirstStart;
+            for (int k = 0; k < donorWords.Count; k++)
+            {
+                int wEnd = donorWords[k].StartMs + Math.Max(1, donorWords[k].DurationMs);
+                if (wEnd > donorLastEnd) donorLastEnd = wEnd;
+            }
+            int donorWordSpan = donorLastEnd - donorFirstStart;
+
+            int maxAllowedEnd = (i + 1 < targetLines.Count)
+                ? Math.Max(targetLine.StartMs + 200, targetLines[i + 1].StartMs)
+                : Math.Max(targetLine.EndMs, targetLine.StartMs + Math.Max(200, donorWordSpan));
+
+            int availableWindow = maxAllowedEnd - targetLine.StartMs;
+            if (donorWordSpan < 300 || donorWordSpan > availableWindow + 1200)
+            {
+                result.Add(targetLine);
+                continue;
+            }
+
+            int donorBase = Math.Min(donorLineStartMs, donorFirstStart);
+            int shift = targetLine.StartMs - donorBase;
+
+            int wordCount = donorWords.Count;
+            var rawStarts = new int[wordCount];
+            var rawDurs = new int[wordCount];
+            int rawLastEnd = targetLine.StartMs;
+
+            for (int k = 0; k < wordCount; k++)
+            {
+                var w = donorWords[k];
+                int wStart = Math.Max(targetLine.StartMs, w.StartMs + shift);
+                if (k > 0 && wStart < rawStarts[k - 1])
+                    wStart = rawStarts[k - 1];
+                int wDur = Math.Max(1, w.DurationMs);
+                rawStarts[k] = wStart;
+                rawDurs[k] = wDur;
+                int wEnd = wStart + wDur;
+                if (wEnd > rawLastEnd) rawLastEnd = wEnd;
+            }
+
+            var shiftedWords = new List<LyricWord>(wordCount);
+            int shiftedLastEnd = targetLine.StartMs;
+
+            if (rawLastEnd > maxAllowedEnd)
+            {
+                double rawSpan = Math.Max(1.0, rawLastEnd - targetLine.StartMs);
+                double scale = availableWindow / rawSpan;
+                int prevStart = targetLine.StartMs;
+
+                for (int k = 0; k < wordCount; k++)
+                {
+                    int relStart = (int)Math.Round((rawStarts[k] - targetLine.StartMs) * scale);
+                    int wStart = targetLine.StartMs + Math.Clamp(relStart, 0, Math.Max(0, availableWindow - 1));
+                    if (k > 0 && wStart < prevStart)
+                        wStart = prevStart;
+
+                    int wDur = Math.Max(1, (int)Math.Round(rawDurs[k] * scale));
+                    if (wStart + wDur > maxAllowedEnd)
+                        wDur = Math.Max(1, maxAllowedEnd - wStart);
+
+                    prevStart = wStart;
+                    shiftedWords.Add(new LyricWord(wStart, wDur, donorWords[k].Text));
+                    int wEnd = wStart + wDur;
+                    if (wEnd > shiftedLastEnd) shiftedLastEnd = wEnd;
+                }
+            }
+            else
+            {
+                for (int k = 0; k < wordCount; k++)
+                {
+                    shiftedWords.Add(new LyricWord(rawStarts[k], rawDurs[k], donorWords[k].Text));
+                    int wEnd = rawStarts[k] + rawDurs[k];
+                    if (wEnd > shiftedLastEnd) shiftedLastEnd = wEnd;
+                }
+            }
+
+            // Restore uncensored display words if donor came from a Clean version containing pure-asterisk tokens (e.g. "****")
+            RestoreCensoredAsteriskWords(shiftedWords, targetLine.Text, ref donorDisplayText);
+
+            int newEndMs = Math.Clamp(shiftedLastEnd, targetLine.StartMs + 200, maxAllowedEnd);
+            result.Add(targetLine with
+            {
+                EndMs = newEndMs,
+                Text = donorDisplayText,
+                Words = shiftedWords
+            });
+            verbatimCount++;
+        }
+
+        if (verbatimCount < 6 || (double)verbatimCount / targetLines.Count < 0.60)
+            return null;
+
+        return result;
+    }
+
+    private static bool NeedsAsciiSpaceBetween(string left, string right)
+    {
+        if (string.IsNullOrEmpty(left) || string.IsNullOrEmpty(right)) return false;
+        char lc = left[^1];
+        char rc = right[0];
+        if (char.IsWhiteSpace(lc) || char.IsWhiteSpace(rc)) return false;
+        return (lc <= 0x7F && !char.IsControl(lc)) || (rc <= 0x7F && !char.IsControl(rc));
+    }
+
+    private static void RestoreCensoredAsteriskWords(List<LyricWord> words, string targetText, ref string displayText)
+    {
+        if (words.Count == 0 || string.IsNullOrWhiteSpace(targetText)) return;
+
+        static bool IsPureAsterisks(string s)
+        {
+            if (s.Length == 0) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] != '*') return false;
+            }
+            return true;
+        }
+
+        bool hasCensored = false;
+        var tokenIndices = new List<int>(words.Count);
+        for (int k = 0; k < words.Count; k++)
+        {
+            string core = words[k].Text.Trim();
+            if (core.Length == 0) continue;
+            tokenIndices.Add(k);
+            if (!hasCensored && IsPureAsterisks(core))
+            {
+                hasCensored = true;
+            }
+        }
+
+        if (!hasCensored) return;
+
+        var targetTokens = targetText.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (tokenIndices.Count != targetTokens.Length) return;
+
+        bool changed = false;
+        for (int idx = 0; idx < tokenIndices.Count; idx++)
+        {
+            int k = tokenIndices[idx];
+            string raw = words[k].Text;
+            string core = raw.Trim();
+            if (!IsPureAsterisks(core)) continue;
+
+            string replacement = targetTokens[idx];
+            if (string.IsNullOrEmpty(replacement) || replacement.Contains('*', StringComparison.Ordinal))
+                continue;
+
+            int coreStart = raw.IndexOf(core, StringComparison.Ordinal);
+            string leadingWs = coreStart > 0 ? raw[..coreStart] : "";
+            string trailingWs = (coreStart + core.Length < raw.Length) ? raw[(coreStart + core.Length)..] : "";
+
+            words[k] = words[k] with { Text = leadingWs + replacement + trailingWs };
+            changed = true;
+        }
+
+        if (changed)
+        {
+            displayText = string.Concat(words.Select(w => w.Text)).Trim();
+        }
+    }
+
     private const uint LCMAP_SIMPLIFIED_CHINESE = 0x02000000;
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]

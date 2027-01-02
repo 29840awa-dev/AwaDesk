@@ -51,7 +51,7 @@ public sealed class MusicConfig
 {
     public string Provider { get; set; } = "kuwo";
     public string KuwoExePath { get; set; } = @"D:\酷我音乐\kuwo\kuwomusic\9.3.9.0_BD1\bin\kwmusic.exe";
-    public bool AutoLaunchKuwo { get; set; } = true;
+    public bool AutoLaunchKuwo { get; set; } = false;
     public List<string> LyricSourcePriority { get; set; } = new() { "netease", "kugou", "qq" };
 }
 

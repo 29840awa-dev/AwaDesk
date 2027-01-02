@@ -49,9 +49,67 @@ public sealed class LyricService
         string cachePath = GetCachePath(title, author);
         LyricCacheEntry? existingCache = TryReadCache(cachePath);
 
+        // Instrumental / off-vocal / karaoke tracks: skip lyric search so vocal lyrics are never forced onto instrumentals.
+        if (LyricParser.IsInstrumentalTitle(title))
+        {
+            string instAlbum = "";
+            string instCover = "";
+            int instDuration = knownDurationMs is > 0 ? knownDurationMs.Value : 0;
+
+            if (knownDurationMs is null or <= 30_000)
+            {
+                bool instHasKana = LyricParser.ContainsJapaneseKana(title) || LyricParser.ContainsJapaneseKana(author);
+                string instSearchTitle = instHasKana ? title : LyricParser.ToSimplifiedChinese(title);
+                string instSearchAuthor = instHasKana ? author : LyricParser.ToSimplifiedChinese(author);
+                var meta = await _kuwoMetaService.FetchTrackMetaAsync(instSearchTitle, instSearchAuthor, cancellationToken);
+                if (meta is not null)
+                {
+                    instAlbum = meta.Album;
+                    instCover = meta.CoverUrl;
+                    if (meta.DurationMs > 0) instDuration = meta.DurationMs;
+
+                    if (onTrackMetaReady is not null && !cancellationToken.IsCancellationRequested &&
+                        (instDuration > 0 || !string.IsNullOrWhiteSpace(instCover) || !string.IsNullOrWhiteSpace(instAlbum)))
+                    {
+                        try { onTrackMetaReady(new TrackEarlyMeta(instAlbum, instCover, instDuration)); } catch { }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(meta.MusicId))
+                    {
+                        string? hdCover = await _kuwoMetaService.FetchHdCoverUrlAsync(meta.MusicId, cancellationToken);
+                        if (!string.IsNullOrWhiteSpace(hdCover))
+                        {
+                            instCover = hdCover;
+                        }
+                    }
+                }
+            }
+
+            return new LyricCacheEntry
+            {
+                Title = title,
+                Author = author,
+                Album = instAlbum,
+                CoverUrl = instCover,
+                DurationMs = instDuration,
+                Source = "instrumental",
+                HasLyrics = false,
+                IsVerbatim = false,
+                OffsetMs = existingCache?.OffsetMs ?? 0,
+                Lines = new List<LyricLine>(),
+                CachedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            };
+        }
+
+        bool cacheDurationMismatched = existingCache is not null &&
+                                       knownDurationMs is > 30_000 &&
+                                       existingCache.DurationMs > 0 &&
+                                       Math.Abs(existingCache.DurationMs - knownDurationMs.Value) > 6_000;
+
         bool cacheValid = existingCache is not null &&
                           existingCache.SchemaVersion == LyricCacheEntry.CurrentSchemaVersion &&
-                          existingCache.HasLyrics;
+                          existingCache.HasLyrics &&
+                          !cacheDurationMismatched;
         if (!forceRefresh && cacheValid)
         {
             return existingCache!;
@@ -95,7 +153,7 @@ public sealed class LyricService
         }
 
         using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        raceCts.CancelAfter(TimeSpan.FromMilliseconds(3500));
+        raceCts.CancelAfter(TimeSpan.FromMilliseconds(6500));
 
         // Resolve Kuwo 500x500 HD cover in parallel with the 3 lyric sources;
         // if Kuwo's initial search result had no cover, emit HD cover immediately as soon as it arrives.
@@ -111,6 +169,7 @@ public sealed class LyricService
         var valid = new List<LyricSearchResult>();
         bool fastReturnTriggered = false;
         bool tightenedOnLrc = false;
+        bool wantTranslation = _configStore.Current.Lyric.ShowTranslation;
 
         while (pending.Count > 0)
         {
@@ -146,8 +205,13 @@ public sealed class LyricService
                                        res.DurationMs <= 0 ||
                                        Math.Abs(res.DurationMs - targetDurationMs.Value) <= 5_000;
 
+                bool resHasTranslation = res.Lines.Any(l => !string.IsNullOrEmpty(l.Translation));
+                bool needTranslationWindow = wantTranslation &&
+                                             !resHasTranslation &&
+                                             !LyricParser.IsPredominantlyChinese(res.Lines);
+
                 // As soon as we have a high-confidence, duration-aligned studio verbatim result,
-                // wait at most 350ms for peers then return immediately.
+                // wait at most 350ms for peers (or 1500ms if bilingual translation is enabled and still missing).
                 if (!fastReturnTriggered &&
                     res.IsVerbatim &&
                     res.Score >= 0.82 &&
@@ -157,7 +221,7 @@ public sealed class LyricService
                     pending.Count > 0)
                 {
                     fastReturnTriggered = true;
-                    raceCts.CancelAfter(TimeSpan.FromMilliseconds(350));
+                    raceCts.CancelAfter(TimeSpan.FromMilliseconds(needTranslationWindow ? 1500 : 350));
                 }
                 else if (!fastReturnTriggered &&
                          !tightenedOnLrc &&
@@ -167,9 +231,9 @@ public sealed class LyricService
                          !LyricParser.HasUnrequestedVersionTag(searchTitle, res.MatchedTitle) &&
                          pending.Count > 0)
                 {
-                    // Already have a solid lyric match; cap remaining wait for slow peers to 1.2s
+                    // Already have a solid lyric match; keep at least 1500ms if awaiting domestic human translation
                     tightenedOnLrc = true;
-                    raceCts.CancelAfter(TimeSpan.FromMilliseconds(1200));
+                    raceCts.CancelAfter(TimeSpan.FromMilliseconds(needTranslationWindow ? 1500 : 1200));
                 }
             }
         }
@@ -207,7 +271,7 @@ public sealed class LyricService
             targetDurationMs is > 30_000 &&
             best is not null &&
             best.DurationMs > 0 &&
-            Math.Abs(best.DurationMs - targetDurationMs.Value) > 10_000;
+            Math.Abs(best.DurationMs - targetDurationMs.Value) > 8_000;
 
         if (finalLines.Count == 0 || isDurationMismatched)
         {
@@ -259,6 +323,128 @@ public sealed class LyricService
             durationMs = targetDurationMs.Value;
         }
 
+        // Cross-source human translation grafting (Stage 1: ±800ms same-duration; Stage 2: cross-duration DP sequence alignment)
+        int refDur = targetDurationMs is > 30_000 ? targetDurationMs.Value : durationMs;
+        var sourcePriority = _configStore.Current.Music.LyricSourcePriority;
+        double GetSourcePriorityBonus(string source)
+        {
+            int idx = sourcePriority.FindIndex(p => string.Equals(p, source, StringComparison.OrdinalIgnoreCase));
+            return idx >= 0 ? (sourcePriority.Count - idx) * 0.015 : 0.0;
+        }
+
+        static bool IsCrossDurationDonorEligible(LyricSearchResult donor, string queryTitle, int referenceDurationMs)
+        {
+            if (donor.Score < 0.80) return false;
+            if (LyricParser.HasUnrequestedVersionTag(queryTitle, donor.MatchedTitle)) return false;
+            if (referenceDurationMs > 30_000 && donor.DurationMs > 0)
+            {
+                if (donor.DurationMs < 60_000) return false;
+                double ratio = (double)donor.DurationMs / referenceDurationMs;
+                if (ratio < 0.65 || ratio > 1.55) return false;
+            }
+            return true;
+        }
+
+        if (finalLines.Count >= 4 && !finalLines.Any(l => !string.IsNullOrEmpty(l.Translation)))
+        {
+            List<LyricLine>? bestGrafted = null;
+            int bestGraftedCount = 0;
+            int bestMatchedCount = 0;
+
+            // Stage 1: Same-duration timestamp-aligned translation grafting (±800ms)
+            foreach (var donor in valid.OrderByDescending(v => v.Score + LyricParser.ComputeDurationAdjustment(v.DurationMs, targetDurationMs)))
+            {
+                if (!donor.Lines.Any(l => !string.IsNullOrEmpty(l.Translation)))
+                    continue;
+                if (LyricParser.HasUnrequestedVersionTag(searchTitle, donor.MatchedTitle))
+                    continue;
+                if (refDur > 30_000 && donor.DurationMs > 0 && Math.Abs(donor.DurationMs - refDur) > 10_000)
+                    continue;
+
+                var grafted = LyricParser.TryGraftTranslations(
+                    finalLines,
+                    donor.Lines,
+                    out int matchedCount,
+                    out int graftedCount,
+                    toleranceMs: 800);
+                if (grafted is not null &&
+                    (graftedCount > bestGraftedCount ||
+                     (graftedCount == bestGraftedCount && matchedCount > bestMatchedCount)))
+                {
+                    bestGrafted = grafted;
+                    bestGraftedCount = graftedCount;
+                    bestMatchedCount = matchedCount;
+                }
+            }
+
+            // Stage 2: Cross-duration sequence-aligned translation grafting (e.g. extended intro/outro master)
+            if (bestGrafted is null && finalLines.Count >= 6)
+            {
+                foreach (var donor in valid.OrderByDescending(v => v.Score + GetSourcePriorityBonus(v.Source)))
+                {
+                    if (!donor.Lines.Any(l => !string.IsNullOrEmpty(l.Translation)))
+                        continue;
+                    if (!IsCrossDurationDonorEligible(donor, searchTitle, refDur))
+                        continue;
+
+                    var grafted = LyricParser.TryGraftTranslationsBySequence(
+                        finalLines,
+                        donor.Lines,
+                        out int matchedCount,
+                        out int graftedCount);
+                    if (grafted is not null &&
+                        (graftedCount > bestGraftedCount ||
+                         (graftedCount == bestGraftedCount && matchedCount > bestMatchedCount)))
+                    {
+                        bestGrafted = grafted;
+                        bestGraftedCount = graftedCount;
+                        bestMatchedCount = matchedCount;
+                    }
+                }
+            }
+
+            if (bestGrafted is not null)
+            {
+                finalLines = bestGrafted;
+            }
+        }
+
+        // Cross-duration same-tempo verbatim grafting (runs after translation grafting so grafted Translations are preserved)
+        if (!finalVerbatim && finalLines.Count >= 6)
+        {
+            List<LyricLine>? bestVerbatim = null;
+            int bestVerbatimCount = 0;
+            int bestMatchedCount = 0;
+
+            foreach (var donor in valid.OrderByDescending(v => v.Score + GetSourcePriorityBonus(v.Source)))
+            {
+                if (!donor.IsVerbatim)
+                    continue;
+                if (!IsCrossDurationDonorEligible(donor, searchTitle, refDur))
+                    continue;
+
+                var grafted = LyricParser.TryGraftVerbatimBySequence(
+                    finalLines,
+                    donor.Lines,
+                    out int matchedCount,
+                    out int verbatimCount);
+                if (grafted is not null &&
+                    (verbatimCount > bestVerbatimCount ||
+                     (verbatimCount == bestVerbatimCount && matchedCount > bestMatchedCount)))
+                {
+                    bestVerbatim = grafted;
+                    bestVerbatimCount = verbatimCount;
+                    bestMatchedCount = matchedCount;
+                }
+            }
+
+            if (bestVerbatim is not null)
+            {
+                finalLines = bestVerbatim;
+                finalVerbatim = true;
+            }
+        }
+
         foreach (var peer in valid.OrderByDescending(v => v.Score + LyricParser.ComputeDurationAdjustment(v.DurationMs, targetDurationMs)))
         {
             if (peer.Score < 0.70) continue;
@@ -285,8 +471,13 @@ public sealed class LyricService
             CachedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         };
 
-        // Only persist disk cache when real lyrics were found, avoiding locking transient failures as "instrumental"
-        if (!cancellationToken.IsCancellationRequested && entry.HasLyrics)
+        bool finalDurationMismatched = targetDurationMs is > 30_000 &&
+                                       durationMs > 0 &&
+                                       Math.Abs(durationMs - targetDurationMs.Value) > 6_000;
+
+        // Only persist disk cache when real lyrics were found and duration is not severely mismatched,
+        // avoiding locking transient failures or wrong-master versions into disk cache.
+        if (!cancellationToken.IsCancellationRequested && entry.HasLyrics && !finalDurationMismatched)
         {
             TryWriteCache(cachePath, entry);
         }
@@ -360,7 +551,7 @@ public sealed class LyricService
         bool IsDurationAligned(LyricSearchResult c) =>
             referenceDurationMs is null or <= 30_000 ||
             c.DurationMs <= 0 ||
-            Math.Abs(c.DurationMs - referenceDurationMs.Value) <= 10_000;
+            Math.Abs(c.DurationMs - referenceDurationMs.Value) <= 5_000;
 
         // Check whether we have an exact, untagged, duration-aligned original synced lyric (e.g. from LRCLIB)
         // so that a mismatched-artist verbatim cover cannot override a high-confidence original.
@@ -378,7 +569,7 @@ public sealed class LyricService
             ? Math.Max(0.82, bestOriginalSyncScore - 0.12)
             : 0.75;
 
-        // 1. Strongly prefer non-Live/non-DJ/non-cover, duration-aligned (<= 10s diff) verbatim (YRC / KRC / QRC)
+        // 1. Strongly prefer non-Live/non-DJ/non-cover, duration-aligned (<= 5s diff) verbatim (YRC / KRC / QRC)
         var strongVerbatim = candidates
             .Where(c =>
             {
@@ -395,12 +586,12 @@ public sealed class LyricService
             .FirstOrDefault();
         if (strongVerbatim is not null) return strongVerbatim;
 
-        // 2. Otherwise rank by match score + duration alignment (heavily penalizing >10s mismatch by -0.60) + real lyric presence + verbatim + translation
+        // 2. Otherwise rank by match score + duration alignment (heavily penalizing >6s mismatch by -0.60) + real lyric presence + verbatim + translation
         return candidates
             .OrderByDescending(c =>
             {
                 bool hasUnrequestedTag = LyricParser.HasUnrequestedVersionTag(queryTitle, c.MatchedTitle);
-                double durAdj = (referenceDurationMs is > 30_000 && c.DurationMs > 0 && Math.Abs(c.DurationMs - referenceDurationMs.Value) > 10_000)
+                double durAdj = (referenceDurationMs is > 30_000 && c.DurationMs > 0 && Math.Abs(c.DurationMs - referenceDurationMs.Value) > 6_000)
                     ? -0.60
                     : LyricParser.ComputeDurationAdjustment(c.DurationMs, referenceDurationMs);
                 double rank = c.Score + durAdj;

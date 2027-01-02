@@ -39,6 +39,10 @@ public sealed class MusicCoordinator : IDisposable
     private int _currentDurationMs;
     private int _songOffsetMs;
     private string _currentTrackKey = "";
+    private bool _fetchHadKnownDuration;
+    private int _fetchKnownDurationMs;
+    private int _loadedLyricsDurationMs;
+    private bool _durationRefetchAttempted;
     private LyricDocument _currentLyrics = new(false, false, "none", Array.Empty<LyricLine>(), "纯音乐，请欣赏");
 
     private CancellationTokenSource? _fetchCts;
@@ -161,6 +165,8 @@ public sealed class MusicCoordinator : IDisposable
             knownDurationMs = string.Equals(_currentSource, "spotify", StringComparison.OrdinalIgnoreCase) && _currentDurationMs > 30_000
                 ? _currentDurationMs
                 : null;
+            _fetchHadKnownDuration = knownDurationMs.HasValue;
+            _fetchKnownDurationMs = knownDurationMs ?? 0;
         }
 
         TriggerLyricFetch(trackKey, title, author, forceRefresh: true, knownDurationMs: knownDurationMs);
@@ -231,6 +237,10 @@ public sealed class MusicCoordinator : IDisposable
                         _currentDurationMs = 0;
                         _songOffsetMs = 0;
                         _currentTrackKey = "";
+                        _fetchHadKnownDuration = false;
+                        _fetchKnownDurationMs = 0;
+                        _loadedLyricsDurationMs = 0;
+                        _durationRefetchAttempted = false;
                         _accumulatedMs = 0;
                         _pausedSinceTickMs = 0;
                         _playStopwatch.Reset();
@@ -267,6 +277,10 @@ public sealed class MusicCoordinator : IDisposable
                     fetchTitle = snap.Title;
                     fetchAuthor = snap.Author;
                     fetchKnownDurationMs = snap.ReportedDurationMs is > 30_000 ? snap.ReportedDurationMs : null;
+                    _fetchHadKnownDuration = fetchKnownDurationMs.HasValue;
+                    _fetchKnownDurationMs = fetchKnownDurationMs ?? 0;
+                    _loadedLyricsDurationMs = 0;
+                    _durationRefetchAttempted = false;
                 }
                 else
                 {
@@ -295,6 +309,45 @@ public sealed class MusicCoordinator : IDisposable
                         _currentDurationMs = snap.ReportedDurationMs.Value;
                         trackMetaUpdated = true;
                         positionSynced = true;
+                    }
+
+                    // Guard against SMTC reporting track title before TimelineProperties duration arrives:
+                    // once a valid duration (> 30s) arrives for the same song, trigger a single supplementary
+                    // fetch if the initial fetch lacked a known duration or shifted significantly.
+                    if (snap.ReportedDurationMs is > 30_000 && !_durationRefetchAttempted)
+                    {
+                        int reportedDur = snap.ReportedDurationMs.Value;
+                        bool loadedLyricsMismatch = _loadedLyricsDurationMs > 0 &&
+                                                    Math.Abs(_loadedLyricsDurationMs - reportedDur) > 6_000;
+                        bool loadedLyricsAligned = _loadedLyricsDurationMs > 0 &&
+                                                   Math.Abs(_loadedLyricsDurationMs - reportedDur) <= 6_000;
+                        bool fetchDurationShifted = _fetchHadKnownDuration &&
+                                                    _fetchKnownDurationMs > 0 &&
+                                                    Math.Abs(_fetchKnownDurationMs - reportedDur) > 6_000;
+
+                        if (!_fetchHadKnownDuration)
+                        {
+                            _durationRefetchAttempted = true;
+                            _fetchHadKnownDuration = true;
+                            _fetchKnownDurationMs = reportedDur;
+
+                            if (!loadedLyricsAligned)
+                            {
+                                fetchKey = _currentTrackKey;
+                                fetchTitle = _currentTitle;
+                                fetchAuthor = _currentAuthor;
+                                fetchKnownDurationMs = reportedDur;
+                            }
+                        }
+                        else if (fetchDurationShifted || (loadedLyricsMismatch && Math.Abs(_fetchKnownDurationMs - reportedDur) > 5_000))
+                        {
+                            _durationRefetchAttempted = true;
+                            _fetchKnownDurationMs = reportedDur;
+                            fetchKey = _currentTrackKey;
+                            fetchTitle = _currentTitle;
+                            fetchAuthor = _currentAuthor;
+                            fetchKnownDurationMs = reportedDur;
+                        }
                     }
 
                     if (snap.ResetClockToZero)
@@ -539,6 +592,7 @@ public sealed class MusicCoordinator : IDisposable
                     if (_currentDurationMs <= 0 && entry.DurationMs > 0)
                         _currentDurationMs = entry.DurationMs;
 
+                    _loadedLyricsDurationMs = entry.DurationMs;
                     _songOffsetMs = entry.OffsetMs;
                     _currentLyrics = new LyricDocument(
                         HasLyrics: entry.HasLyrics,
