@@ -5,6 +5,17 @@
 
 轻量、高颜值的 Windows 桌面歌词与灵动岛悬浮组件平台，基于 **C# (.NET 10) 原生宿主 + 共享 WebView2 + React / TypeScript / Vite** 构建。
 
+## 下载与安装
+
+前往 [GitHub Releases](https://github.com/29840awa-dev/AwaDesk/releases) 的 Assets 下载对应版本的正式产物（`Source code` 为源码压缩包，非可直接运行的程序）：
+
+- **安装包版（推荐）**：`AwaDesk-v<版本>-win-x64-Setup.exe` — 已内置 .NET 10 桌面运行时，仅需 Windows 10（19041）及以上 x64 系统与 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)，默认安装至 `%LocalAppData%\Programs\AwaDesk`（无需管理员权限），附带开始菜单入口与标准卸载程序。
+- **便携压缩包版**：`AwaDesk-v<版本>-win-x64.zip` — 解压后直接运行 `AwaDesk.exe`（需已安装 [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) 与 WebView2 Runtime）。
+- **校验下载文件**：可对比同名 `.sha256` 文件或 Release 页面的摘要值：
+  ```powershell
+  Get-FileHash -Algorithm SHA256 .\AwaDesk-v1.2.0-win-x64-Setup.exe
+  ```
+
 ## 核心亮点
 
 - **通用多播放器引擎（Windows SMTC + 酷我兼容 + 可选网页音乐）**：
@@ -41,7 +52,8 @@ AwaDesk/
 │       ├── registry/               # 悬浮组件注册表
 │       ├── settings/               # 可视化设置中心（卡片/歌词/词源/系统）与首次启动向导
 │       └── widgets/                # 桌面歌词 (/lyric)、顶部 Bento 卡片 (/song) 与顶部灵动岛 (/island)
-└── build.ps1                       # 一键前后端类型检查、打包与宿主编译/发布脚本
+├── installer/                      # Inno Setup 6 Windows x64 安装包配置 (AwaDesk.iss)
+└── build.ps1                       # 一键前后端类型检查、打包、发布与安装包构建脚本
 ```
 
 ## 本地构建
@@ -50,7 +62,7 @@ AwaDesk/
 
 - Windows 10 / 11（已安装 WebView2 Runtime）
 - [.NET 10 SDK](https://dotnet.microsoft.com/)
-- [Node.js](https://nodejs.org/) (18+)
+- [Node.js](https://nodejs.org/)（`20.19+` 或 `22.12+`，满足 Vite 8 要求）
 
 ### 构建命令
 
@@ -58,7 +70,7 @@ AwaDesk/
 
 ```powershell
 cd frontend
-npm install
+npm ci
 cd ..
 dotnet restore host/AwaDesk.csproj
 ```
@@ -75,9 +87,22 @@ dotnet restore host/AwaDesk.csproj
 # 仅重新编译 C# 宿主（跳过前端构建）
 ./build.ps1 -SkipFrontend
 
-# 发布为独立输出目录到 dist/AwaDesk
+# 发布为独立输出目录到 dist/AwaDesk（依赖本机 .NET 10 Desktop Runtime）
 ./build.ps1 -Publish
+
+# 构建自包含 Windows x64 安装包（需安装 Inno Setup 6，输出 Setup.exe 与 .sha256）
+./build.ps1 -Installer
 ```
+
+### 制作 Windows x64 安装包
+
+安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（脚本会自动检测 `PATH` 及默认安装路径中的 `ISCC.exe`），在仓库根目录执行：
+
+```powershell
+./build.ps1 -Installer
+```
+
+该命令会自动从 `host/AwaDesk.csproj` 读取版本号，完整构建前端与自带 .NET 10 运行时的自包含 Release 宿主，并在 `dist/` 下生成 `AwaDesk-v<版本>-win-x64-Setup.exe` 及其 `.exe.sha256` 校验文件。
 
 构建完成后，可执行文件位于：
 
