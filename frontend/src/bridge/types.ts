@@ -75,6 +75,7 @@ export interface PlaybackClockPayload {
   timestampMs: number;
   offsetMs: number;
   durationMs: number;
+  songOffsetMs?: number;
 }
 
 export interface LyricWord {
@@ -134,6 +135,22 @@ export interface AltModePayload {
   active: boolean;
 }
 
+export interface SettingsSystemInfo {
+  dataDirectory: string;
+  configPath: string;
+  cacheFileCount: number;
+  cacheTotalBytes: number;
+  autoStartRegistered: boolean;
+  appVersion: string;
+  installedFonts: string[];
+}
+
+export interface SettingsActionResult {
+  action: string;
+  ok: boolean;
+  message: string;
+}
+
 export interface IpcTopicMap {
   'config:full': AppConfig;
   'music:track': TrackInfo;
@@ -144,6 +161,8 @@ export interface IpcTopicMap {
   'sensor:battery': BluetoothBatteryPayload;
   'audio:devices': { pinnedDeviceId: string; devices: AudioDeviceInfo[] };
   'window:altMode': AltModePayload;
+  'settings:systemInfo': SettingsSystemInfo;
+  'settings:actionResult': SettingsActionResult;
 }
 
 export type IpcTopic = keyof IpcTopicMap;

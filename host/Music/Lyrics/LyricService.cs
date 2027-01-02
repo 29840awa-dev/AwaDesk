@@ -499,6 +499,28 @@ public sealed class LyricService
         TryWriteCache(cachePath, entry);
     }
 
+    public (int FileCount, long TotalBytes) GetCacheStats()
+    {
+        int count = 0;
+        long bytes = 0;
+        try
+        {
+            if (!Directory.Exists(_cacheDir)) return (0, 0);
+            foreach (string file in Directory.GetFiles(_cacheDir, "*.json"))
+            {
+                try
+                {
+                    var fi = new FileInfo(file);
+                    count++;
+                    bytes += fi.Length;
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return (count, bytes);
+    }
+
     public int ClearCache()
     {
         int removed = 0;

@@ -1,7 +1,11 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -29,6 +33,8 @@ public sealed class AppController : IDisposable
     private readonly MusicCoordinator _musicCoordinator;
     private readonly HotkeyManager _hotkeyManager;
     private readonly Wf.NotifyIcon _trayIcon;
+    private bool _openSettingsOnStart;
+    private bool _lastAutoStart;
     private bool _disposed;
 
     public AppController(Dispatcher dispatcher, string[] args)
@@ -79,8 +85,11 @@ public sealed class AppController : IDisposable
             _ipc,
             _lyricService,
             _coverCache,
-            () => new CompositeMusicProvider(_coverCache.CoversDirectory));
+            () => new CompositeMusicProvider(
+                _coverCache.CoversDirectory,
+                () => _configStore.Current.Music.Provider));
 
+        _lastAutoStart = _configStore.Current.General.AutoStart;
         _hotkeyManager = new HotkeyManager();
         _trayIcon = CreateTrayIcon();
 
@@ -97,6 +106,11 @@ public sealed class AppController : IDisposable
         RegisterDefaultHotkeys();
 
         await _windowManager.InitializeAsync();
+
+        if (_openSettingsOnStart)
+        {
+            await _windowManager.OpenSettingsWindowAsync(_trayIcon.Icon);
+        }
 
         // Delayed Kuwo Music auto-launch (1.5s after startup so UI initializes with zero I/O contention)
         if (_configStore.Current.Music.AutoLaunchKuwo)
@@ -142,6 +156,10 @@ public sealed class AppController : IDisposable
             {
                 songY = sy;
             }
+            else if (string.Equals(arg, "--open-settings", StringComparison.OrdinalIgnoreCase))
+            {
+                _openSettingsOnStart = true;
+            }
         }
 
         if ((lyricX.HasValue || lyricY.HasValue) &&
@@ -163,6 +181,14 @@ public sealed class AppController : IDisposable
         {
             _ipc.Publish("config:full", cfg, sticky: true);
             _audioSensor.SetPinnedDeviceId(cfg.General.PinnedAudioDeviceId);
+            _musicCoordinator.NotifyConfigChanged();
+
+            if (cfg.General.AutoStart != _lastAutoStart)
+            {
+                _lastAutoStart = cfg.General.AutoStart;
+                AutoStartManager.SetEnabled(cfg.General.AutoStart);
+            }
+
             _dispatcher.BeginInvoke(async () =>
             {
                 await _windowManager.SyncWindowsWithConfigAsync(cfg);
@@ -201,6 +227,187 @@ public sealed class AppController : IDisposable
             {
                 _musicCoordinator.AdjustSongOffset(deltaMs);
             }
+        });
+
+        _ipc.RegisterCommand("lyric:setSongOffset", (_, payload) =>
+        {
+            if (payload.ValueKind == JsonValueKind.Object &&
+                payload.TryGetProperty("offsetMs", out var oEl) &&
+                oEl.TryGetInt32(out int offsetMs))
+            {
+                _musicCoordinator.SetSongOffset(offsetMs);
+            }
+        });
+
+        _ipc.RegisterCommand("lyric:resetOffset", (_, _) =>
+        {
+            _musicCoordinator.ResetSongOffset();
+        });
+
+        _ipc.RegisterCommand("lyric:refetch", (widgetId, _) =>
+        {
+            _musicCoordinator.RefetchCurrentLyrics();
+            _ipc.SendTo(widgetId, "settings:actionResult", new
+            {
+                action = "lyric:refetch",
+                ok = true,
+                message = "已触发重新抓取当前歌曲歌词"
+            });
+        });
+
+        _ipc.RegisterCommand("lyric:clearCache", (widgetId, _) =>
+        {
+            int removed = _lyricService.ClearCache();
+            SendSettingsSystemInfo(widgetId);
+            _ipc.SendTo(widgetId, "settings:actionResult", new
+            {
+                action = "lyric:clearCache",
+                ok = true,
+                message = removed > 0 ? $"已清理 {removed} 条本地歌词缓存" : "本地歌词缓存当前为空"
+            });
+        });
+
+        _ipc.RegisterCommand("window:resetPositions", (widgetId, payload) =>
+        {
+            string target = "all";
+            if (payload.ValueKind == JsonValueKind.Object &&
+                payload.TryGetProperty("widgetId", out var idEl) &&
+                !string.IsNullOrWhiteSpace(idEl.GetString()))
+            {
+                target = idEl.GetString()!.Trim().ToLowerInvariant();
+            }
+
+            _configStore.Update(c =>
+            {
+                if (target is "all" or "song")
+                {
+                    c.Widgets["song"].X = 1975;
+                    c.Widgets["song"].Y = 35;
+                    c.Widgets["song"].Width = 565;
+                    c.Widgets["song"].Height = 140;
+                    c.Widgets["song"].Locked = true;
+                }
+                if (target is "all" or "lyric")
+                {
+                    c.Widgets["lyric"].X = 1975;
+                    c.Widgets["lyric"].Y = 205;
+                    c.Widgets["lyric"].Width = 565;
+                    c.Widgets["lyric"].Height = 920;
+                    c.Widgets["lyric"].Locked = true;
+                }
+            });
+
+            _ipc.SendTo(widgetId, "settings:actionResult", new
+            {
+                action = "window:resetPositions",
+                ok = true,
+                message = "已恢复默认坐标与尺寸"
+            });
+        });
+
+        _ipc.RegisterCommand("app:openSettings", (_, _) =>
+        {
+            _dispatcher.BeginInvoke(async () => await _windowManager.OpenSettingsWindowAsync(_trayIcon.Icon));
+        });
+
+        _ipc.RegisterCommand("app:launchKuwo", (widgetId, _) =>
+        {
+            string path = _configStore.Current.Music.KuwoExePath;
+            Task.Run(() =>
+            {
+                bool launched = KuwoMusicProvider.TryAutoLaunchKuwo(path);
+                _ipc.SendTo(widgetId, "settings:actionResult", new
+                {
+                    action = "app:launchKuwo",
+                    ok = launched,
+                    message = launched ? "已启动酷我音乐" : "未找到酷我可执行文件，请检查路径"
+                });
+            });
+        });
+
+        _ipc.RegisterCommand("app:pickKuwoExe", (widgetId, _) =>
+        {
+            _dispatcher.BeginInvoke(() =>
+            {
+                try
+                {
+                    using var dlg = new Wf.OpenFileDialog
+                    {
+                        Title = "选择酷我音乐主程序 (kwmusic.exe)",
+                        Filter = "可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*",
+                        CheckFileExists = true
+                    };
+                    string curPath = _configStore.Current.Music.KuwoExePath;
+                    if (!string.IsNullOrWhiteSpace(curPath))
+                    {
+                        string? dir = Path.GetDirectoryName(curPath);
+                        if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                        {
+                            dlg.InitialDirectory = dir;
+                        }
+                    }
+
+                    if (dlg.ShowDialog() == Wf.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
+                    {
+                        string selected = dlg.FileName;
+                        _configStore.Update(c => c.Music.KuwoExePath = selected);
+                        _ipc.SendTo(widgetId, "settings:actionResult", new
+                        {
+                            action = "app:pickKuwoExe",
+                            ok = true,
+                            message = "已更新酷我音乐路径"
+                        });
+                    }
+                }
+                catch { }
+            });
+        });
+
+        _ipc.RegisterCommand("app:openDataDir", (_, _) =>
+        {
+            try
+            {
+                Directory.CreateDirectory(_configStore.DataDirectory);
+                Process.Start(new ProcessStartInfo(_configStore.DataDirectory) { UseShellExecute = true });
+            }
+            catch { }
+        });
+
+        _ipc.RegisterCommand("app:openConfigFile", (_, _) =>
+        {
+            try
+            {
+                if (File.Exists(_configStore.ConfigPath))
+                {
+                    Process.Start(new ProcessStartInfo(_configStore.ConfigPath) { UseShellExecute = true });
+                }
+            }
+            catch { }
+        });
+
+        _ipc.RegisterCommand("config:resetDefaults", (widgetId, _) =>
+        {
+            _configStore.Update(c =>
+            {
+                var def = AppConfig.CreateDefault();
+                c.SchemaVersion = def.SchemaVersion;
+                c.Widgets = def.Widgets;
+                c.Lyric = def.Lyric;
+                c.Music = def.Music;
+                c.General = def.General;
+            });
+            SendSettingsSystemInfo(widgetId);
+            _ipc.SendTo(widgetId, "settings:actionResult", new
+            {
+                action = "config:resetDefaults",
+                ok = true,
+                message = "已恢复全部默认配置"
+            });
+        });
+
+        _ipc.RegisterCommand("settings:getSystemInfo", (widgetId, _) =>
+        {
+            SendSettingsSystemInfo(widgetId);
         });
 
         _ipc.RegisterCommand("window:setLocked", (widgetId, payload) =>
@@ -287,6 +494,66 @@ public sealed class AppController : IDisposable
             out _);
     }
 
+    private void SendSettingsSystemInfo(string widgetId)
+    {
+        var (fileCount, totalBytes) = _lyricService.GetCacheStats();
+        bool autoStartReg = AutoStartManager.IsEnabled();
+        string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.3.0";
+
+        var curated = new[]
+        {
+            "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "PingFang SC",
+            "HarmonyOS Sans SC",
+            "MiSans",
+            "Source Han Sans SC",
+            "Noto Sans SC",
+            "Segoe UI",
+            "DengXian",
+            "SimHei"
+        };
+
+        var installedFonts = new List<string>();
+        try
+        {
+            using var fc = new InstalledFontCollection();
+            var allNames = new HashSet<string>(
+                fc.Families.Select(f => f.Name).Where(n => !string.IsNullOrWhiteSpace(n)),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (var name in curated)
+            {
+                if (allNames.Contains(name))
+                {
+                    installedFonts.Add(name);
+                }
+            }
+            foreach (var name in allNames.OrderBy(n => n, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!installedFonts.Contains(name, StringComparer.OrdinalIgnoreCase))
+                {
+                    installedFonts.Add(name);
+                }
+            }
+        }
+        catch
+        {
+            installedFonts.AddRange(curated);
+        }
+
+        _ipc.SendTo(widgetId, "settings:systemInfo", new
+        {
+            dataDirectory = _configStore.DataDirectory,
+            configPath = _configStore.ConfigPath,
+            cacheFileCount = fileCount,
+            cacheTotalBytes = totalBytes,
+            autoStartRegistered = autoStartReg,
+            appVersion = version,
+            installedFonts
+        });
+    }
+
     private void ToggleTopCardsHidden()
     {
         _configStore.Update(cfg =>
@@ -355,6 +622,13 @@ public sealed class AppController : IDisposable
             audioLine += $" · 电量 {bat.Percent}%";
         }
         menu.Items.Add(new Wf.ToolStripMenuItem(audioLine) { Enabled = false });
+        menu.Items.Add(new Wf.ToolStripSeparator());
+
+        // Primary entry: Visual Settings Center
+        var openSettingsItem = new Wf.ToolStripMenuItem("⚙  打开设置中心...");
+        openSettingsItem.Font = new Font(openSettingsItem.Font, FontStyle.Bold);
+        openSettingsItem.Click += (_, _) => _dispatcher.BeginInvoke(async () => await _windowManager.OpenSettingsWindowAsync(_trayIcon.Icon));
+        menu.Items.Add(openSettingsItem);
         menu.Items.Add(new Wf.ToolStripSeparator());
 
         // Individual card toggles

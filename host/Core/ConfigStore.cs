@@ -49,10 +49,10 @@ public sealed class LyricStyleConfig
 
 public sealed class MusicConfig
 {
-    public string Provider { get; set; } = "kuwo";
+    public string Provider { get; set; } = "auto";
     public string KuwoExePath { get; set; } = @"D:\酷我音乐\kuwo\kuwomusic\9.3.9.0_BD1\bin\kwmusic.exe";
     public bool AutoLaunchKuwo { get; set; } = false;
-    public List<string> LyricSourcePriority { get; set; } = new() { "netease", "kugou", "qq" };
+    public List<string> LyricSourcePriority { get; set; } = new() { "netease", "kugou", "qq", "lrclib" };
 }
 
 public sealed class GeneralConfig
@@ -66,7 +66,7 @@ public sealed class GeneralConfig
 
 public sealed class AppConfig
 {
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public Dictionary<string, WidgetInstanceConfig> Widgets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -138,17 +138,39 @@ public sealed class AppConfig
             };
         }
 
+        if (string.IsNullOrWhiteSpace(Music.Provider))
+        {
+            Music.Provider = "auto";
+        }
         if (string.IsNullOrWhiteSpace(Music.KuwoExePath))
         {
             Music.KuwoExePath = @"D:\酷我音乐\kuwo\kuwomusic\9.3.9.0_BD1\bin\kwmusic.exe";
         }
         if (Music.LyricSourcePriority is null || Music.LyricSourcePriority.Count == 0)
         {
-            Music.LyricSourcePriority = new List<string> { "netease", "kugou", "qq" };
+            Music.LyricSourcePriority = new List<string> { "netease", "kugou", "qq", "lrclib" };
         }
-        else if (!Music.LyricSourcePriority.Exists(s => string.Equals(s, "kugou", StringComparison.OrdinalIgnoreCase)))
+        else
         {
-            Music.LyricSourcePriority.Add("kugou");
+            string[] knownSources = { "netease", "kugou", "qq", "lrclib" };
+            var cleaned = new List<string>();
+            foreach (var src in Music.LyricSourcePriority)
+            {
+                if (string.IsNullOrWhiteSpace(src)) continue;
+                string norm = src.Trim().ToLowerInvariant();
+                if (!cleaned.Contains(norm, StringComparer.OrdinalIgnoreCase))
+                {
+                    cleaned.Add(norm);
+                }
+            }
+            foreach (var known in knownSources)
+            {
+                if (!cleaned.Contains(known, StringComparer.OrdinalIgnoreCase))
+                {
+                    cleaned.Add(known);
+                }
+            }
+            Music.LyricSourcePriority = cleaned;
         }
     }
 }
@@ -314,6 +336,26 @@ public sealed class ConfigStore
                 };
             }
 
+            cfg.SchemaVersion = 2;
+            changed = true;
+        }
+
+        // One-time migration: SchemaVersion 2 -> 3
+        // Promotes legacy "kuwo" default provider to "auto" (dual-engine Spotify SMTC + Kuwo)
+        // and ensures "lrclib" is registered in LyricSourcePriority.
+        if (cfg.SchemaVersion < 3)
+        {
+            cfg.Music ??= new MusicConfig();
+            if (string.IsNullOrWhiteSpace(cfg.Music.Provider) ||
+                string.Equals(cfg.Music.Provider, "kuwo", StringComparison.OrdinalIgnoreCase))
+            {
+                cfg.Music.Provider = "auto";
+            }
+            if (cfg.Music.LyricSourcePriority is not null &&
+                !cfg.Music.LyricSourcePriority.Exists(s => string.Equals(s, "lrclib", StringComparison.OrdinalIgnoreCase)))
+            {
+                cfg.Music.LyricSourcePriority.Add("lrclib");
+            }
             cfg.SchemaVersion = AppConfig.CurrentSchemaVersion;
             changed = true;
         }

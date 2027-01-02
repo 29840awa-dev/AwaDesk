@@ -113,22 +113,49 @@ public sealed class MusicCoordinator : IDisposable
         StateSummaryChanged?.Invoke();
     }
 
-    public void ResetSongOffset()
+    public void SetSongOffset(int offsetMs)
     {
         string title;
         string author;
+        int clamped = Math.Clamp(offsetMs, -30_000, 30_000);
 
         lock (_stateLock)
         {
             if (!_hasSong) return;
-            _songOffsetMs = 0;
+            _songOffsetMs = clamped;
             title = _currentTitle;
             author = _currentAuthor;
         }
 
-        _lyricService.SaveSongOffset(title, author, 0);
+        _lyricService.SaveSongOffset(title, author, clamped);
         PublishPlaybackClock();
         StateSummaryChanged?.Invoke();
+    }
+
+    public void ResetSongOffset()
+    {
+        SetSongOffset(0);
+    }
+
+    public void NotifyConfigChanged()
+    {
+        bool shouldRepublishLyrics = false;
+        lock (_stateLock)
+        {
+            string configuredNoLyric = _configStore.Current.Lyric.NoLyricText;
+            if (!_currentLyrics.HasLyrics &&
+                !string.Equals(_currentLyrics.Source, "loading", StringComparison.Ordinal) &&
+                !string.Equals(_currentLyrics.NoLyricText, configuredNoLyric, StringComparison.Ordinal))
+            {
+                _currentLyrics = _currentLyrics with { NoLyricText = configuredNoLyric };
+                shouldRepublishLyrics = true;
+            }
+            if (shouldRepublishLyrics)
+            {
+                PublishLyricsLocked();
+            }
+        }
+        PublishPlaybackClock();
     }
 
     public void SeekLocalPositionMs(int positionMs)
@@ -653,7 +680,8 @@ public sealed class MusicCoordinator : IDisposable
                 PositionMs: (int)Math.Clamp(pos, 0, int.MaxValue),
                 TimestampMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 OffsetMs: totalOffset,
-                DurationMs: _currentDurationMs);
+                DurationMs: _currentDurationMs,
+                SongOffsetMs: _songOffsetMs);
         }
 
         _ipc.Publish("music:playback", payload, sticky: true);

@@ -77,17 +77,17 @@ public sealed class KuwoMusicProvider : IMusicProvider
         }
     }
 
-    public static void TryAutoLaunchKuwo(string exePath)
+    public static bool TryAutoLaunchKuwo(string exePath)
     {
         try
         {
             if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
-                return;
+                return false;
 
             var existing = Process.GetProcessesByName("kwmusic");
             try
             {
-                if (existing.Length > 0) return;
+                if (existing.Length > 0) return true;
             }
             finally
             {
@@ -101,8 +101,12 @@ public sealed class KuwoMusicProvider : IMusicProvider
                 WorkingDirectory = Directory.Exists(workDir) ? workDir : AppDomain.CurrentDomain.BaseDirectory,
                 UseShellExecute = true
             });
+            return true;
         }
-        catch { }
+        catch
+        {
+            return false;
+        }
     }
 
     public bool TryPoll(out PlaybackSnapshot snapshot)

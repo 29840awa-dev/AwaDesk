@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -22,6 +23,8 @@ public sealed class WindowManager : IDisposable
     private readonly Dictionary<string, (double X, double Y)> _ephemeralPositionOverrides = new(StringComparer.OrdinalIgnoreCase);
 
     private CoreWebView2Environment? _sharedEnv;
+    private SettingsWindow? _settingsWindow;
+    private bool _settingsOpening;
     private readonly DispatcherTimer _animTimer;
     private readonly DispatcherTimer _zOrderTimer;
     private int _zOrderRetryCount;
@@ -139,6 +142,62 @@ public sealed class WindowManager : IDisposable
         }
     }
 
+    public async Task OpenSettingsWindowAsync(Icon? appIcon = null)
+    {
+        if (_disposed || _sharedEnv is null) return;
+
+        if (_settingsWindow is not null && !_settingsWindow.IsDisposed)
+        {
+            _settingsWindow.BringToFrontSafely();
+            return;
+        }
+
+        if (_settingsOpening) return;
+        _settingsOpening = true;
+        try
+        {
+            var win = new SettingsWindow(_ipc, _wwwrootPath, _cacheRootPath, appIcon);
+            win.FormClosed += (_, _) =>
+            {
+                _ipc.UnregisterTarget(SettingsWindow.TargetId);
+                if (ReferenceEquals(_settingsWindow, win))
+                {
+                    _settingsWindow = null;
+                }
+            };
+
+            _settingsWindow = win;
+            _ipc.RegisterTarget(win);
+            win.Show();
+            win.Activate();
+            await win.InitializeWebViewAsync(_sharedEnv);
+        }
+        catch
+        {
+            CloseSettingsWindow();
+        }
+        finally
+        {
+            _settingsOpening = false;
+        }
+    }
+
+    public void CloseSettingsWindow()
+    {
+        var win = _settingsWindow;
+        _settingsWindow = null;
+        if (win is null) return;
+        _ipc.UnregisterTarget(SettingsWindow.TargetId);
+        try
+        {
+            if (!win.IsDisposed)
+            {
+                win.Close();
+            }
+        }
+        catch { }
+    }
+
     private void OnWidgetMoved(string widgetId, double x, double y)
     {
         if (_ephemeralPositionOverrides.ContainsKey(widgetId))
@@ -230,6 +289,10 @@ public sealed class WindowManager : IDisposable
             foreach (var win in _windows.Values)
             {
                 if (win.Hwnd == fg) return false;
+            }
+            if (_settingsWindow is not null && !_settingsWindow.IsDisposed && _settingsWindow.IsHandleCreated && _settingsWindow.Handle == fg)
+            {
+                return false;
             }
 
             if (!NativeMethods.IsWindowVisible(fg) || NativeMethods.IsIconic(fg))
@@ -341,6 +404,7 @@ public sealed class WindowManager : IDisposable
         _disposed = true;
         _animTimer.Stop();
         _zOrderTimer.Stop();
+        CloseSettingsWindow();
         foreach (var id in _windows.Keys.ToList())
         {
             CloseWidget(id);

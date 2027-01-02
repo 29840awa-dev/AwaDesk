@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { findWidgetByRoute } from './registry/widgetRegistry';
+import { SettingsApp } from './settings/SettingsApp';
 
 function getCurrentHashRoute(): string {
   const hash = window.location.hash || '#/lyric';
@@ -14,6 +15,11 @@ export const App: React.FC = () => {
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
+
+  const normalized = route.split('?')[0].trim().toLowerCase();
+  if (normalized === 'settings') {
+    return <SettingsApp />;
+  }
 
   const descriptor = findWidgetByRoute(route);
   if (!descriptor) {

@@ -334,6 +334,11 @@ internal static class NativeMethods
     public const uint VK_OEM_4 = 0xDB; // '['
     public const uint VK_OEM_6 = 0xDD; // ']'
 
+    public const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
+    public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    public const int DWMWA_CAPTION_COLOR = 35;
+    public const int DWMWA_TEXT_COLOR = 36;
+
     public const int QUNS_RUNNING_D3D_FULL_SCREEN = 3;
 
     public const uint CM_GETIDLIST_FILTER_ENUMERATOR = 0x00000001;
@@ -379,6 +384,9 @@ internal static class NativeMethods
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS pMarInset);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
     [DllImport("user32.dll")]
     public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);

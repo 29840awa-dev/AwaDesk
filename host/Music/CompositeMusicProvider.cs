@@ -11,6 +11,7 @@ public sealed class CompositeMusicProvider : IMusicProvider
 {
     private readonly SmtcMusicProvider _smtc;
     private readonly KuwoMusicProvider _kuwo;
+    private readonly Func<string>? _providerModeGetter;
 
     private string? _activeSourceId;
     private string? _lastPlayingSourceId;
@@ -20,24 +21,35 @@ public sealed class CompositeMusicProvider : IMusicProvider
 
     public string Id => "composite";
 
-    public CompositeMusicProvider(string? coversDirectory = null)
+    public CompositeMusicProvider(string? coversDirectory = null, Func<string>? providerModeGetter = null)
     {
         _smtc = new SmtcMusicProvider(coversDirectory);
         _kuwo = new KuwoMusicProvider();
+        _providerModeGetter = providerModeGetter;
     }
 
     public bool TryPoll(out PlaybackSnapshot snapshot)
     {
-        snapshot = new PlaybackSnapshot(false, "", "", true, SourceId: _activeSourceId ?? "kuwo");
+        string mode = (_providerModeGetter?.Invoke() ?? "auto").Trim().ToLowerInvariant();
+        bool enableSmtc = mode != "kuwo";
+        bool enableKuwo = mode != "spotify";
+
+        snapshot = new PlaybackSnapshot(false, "", "", true, SourceId: _activeSourceId ?? (enableSmtc ? "spotify" : "kuwo"));
         if (_disposed) return false;
 
         bool smtcOk = false;
         PlaybackSnapshot smtcSnap = new(false, "", "", true, SourceId: _smtc.Id);
-        try { smtcOk = _smtc.TryPoll(out smtcSnap); } catch { }
+        if (enableSmtc)
+        {
+            try { smtcOk = _smtc.TryPoll(out smtcSnap); } catch { }
+        }
 
         bool kuwoOk = false;
         PlaybackSnapshot kuwoSnap = new(false, "", "", true, SourceId: _kuwo.Id);
-        try { kuwoOk = _kuwo.TryPoll(out kuwoSnap); } catch { }
+        if (enableKuwo)
+        {
+            try { kuwoOk = _kuwo.TryPoll(out kuwoSnap); } catch { }
+        }
 
         bool smtcHas = smtcOk && smtcSnap.HasSong;
         bool kuwoHas = kuwoOk && kuwoSnap.HasSong;

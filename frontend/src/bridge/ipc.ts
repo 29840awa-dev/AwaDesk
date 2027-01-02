@@ -88,7 +88,34 @@ class AwaDeskIpcClient {
 
   public send(type: string, payload: unknown = {}): void {
     const webview = window.chrome?.webview;
-    if (!webview) return;
+    if (!webview) {
+      // Support interactive local Vite dev preview when running outside WebView2
+      if (import.meta.env.DEV) {
+        if (type === 'config:update' && payload && typeof payload === 'object') {
+          this.emit('config:full', payload);
+        } else if (type === 'audio:listDevices') {
+          const cfg = this.latestValues.get('config:full') as { general?: { pinnedAudioDeviceId?: string } } | undefined;
+          this.emit('audio:devices', {
+            pinnedDeviceId: cfg?.general?.pinnedAudioDeviceId ?? '',
+            devices: [
+              { id: 'mock-airpods', name: '耳机 (AirPods Pro)', shortName: 'AirPods Pro', isCurrent: true },
+              { id: 'mock-speakers', name: '扬声器 (Realtek Audio)', shortName: 'Realtek Audio', isCurrent: false },
+            ],
+          });
+        } else if (type === 'settings:getSystemInfo') {
+          this.emit('settings:systemInfo', {
+            dataDirectory: 'C:\\Users\\awa\\AppData\\Local\\AwaDesk',
+            configPath: 'C:\\Users\\awa\\AppData\\Local\\AwaDesk\\config.json',
+            cacheFileCount: 28,
+            cacheTotalBytes: 245760,
+            autoStartRegistered: false,
+            appVersion: '0.3.0',
+            installedFonts: ['Microsoft YaHei UI', 'PingFang SC', 'HarmonyOS Sans SC', 'MiSans', 'Segoe UI'],
+          });
+        }
+      }
+      return;
+    }
     try {
       webview.postMessage({ type, payload });
     } catch {
@@ -176,10 +203,10 @@ class AwaDeskIpcClient {
         globalOffsetMs: 0,
       },
       music: {
-        provider: 'kuwo',
-        kuwoExePath: '',
-        autoLaunchKuwo: true,
-        lyricSourcePriority: ['netease', 'qq'],
+        provider: 'auto',
+        kuwoExePath: 'D:\\酷我音乐\\kuwo\\kuwomusic\\9.3.9.0_BD1\\bin\\kwmusic.exe',
+        autoLaunchKuwo: false,
+        lyricSourcePriority: ['netease', 'kugou', 'qq', 'lrclib'],
       },
       general: {
         topCardsHidden: false,
@@ -265,6 +292,7 @@ class AwaDeskIpcClient {
         positionMs: (Date.now() - start) % 16000,
         timestampMs: Date.now(),
         offsetMs: 0,
+        songOffsetMs: 0,
         durationMs: 298000,
       });
     }, 200);

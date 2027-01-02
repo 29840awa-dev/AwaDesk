@@ -30,7 +30,8 @@ public sealed record PlaybackClockPayload(
     int PositionMs,
     long TimestampMs,
     int OffsetMs,
-    int DurationMs);
+    int DurationMs,
+    int SongOffsetMs = 0);
 
 public sealed record LyricWord(
     int StartMs,

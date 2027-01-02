@@ -453,6 +453,8 @@ export const LyricWidget: React.FC = () => {
     };
     if (styleCfg.colorMode === 'custom') {
       customVars['--lyric-active'] = styleCfg.customColor;
+      customVars['--lyric-dim'] = `color-mix(in srgb, ${styleCfg.customColor} 42%, transparent)`;
+      customVars['--lyric-sub'] = `color-mix(in srgb, ${styleCfg.customColor} 72%, transparent)`;
       customVars['--lyric-shadow'] = styleCfg.customShadowColor;
     }
     return customVars as React.CSSProperties;
