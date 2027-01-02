@@ -40,93 +40,40 @@ public sealed class NeteaseLyricSource : ILyricSource
     {
         try
         {
-            string query = string.IsNullOrWhiteSpace(author) ? title : $"{title} {author}";
-            using var form = new FormUrlEncodedContent(new Dictionary<string, string>
-            {
-                ["s"] = query,
-                ["type"] = "1",
-                ["limit"] = "8",
-                ["offset"] = "0"
-            });
-
-            using var searchResp = await Http.PostAsync("https://music.163.com/api/cloudsearch/pc", form, cancellationToken);
-            if (!searchResp.IsSuccessStatusCode) return null;
-
-            string searchJson = await searchResp.Content.ReadAsStringAsync(cancellationToken);
-            using var searchDoc = JsonDocument.Parse(searchJson);
-            if (!searchDoc.RootElement.TryGetProperty("result", out var resultEl) ||
-                !resultEl.TryGetProperty("songs", out var songsEl) ||
-                songsEl.ValueKind != JsonValueKind.Array)
-            {
-                return null;
-            }
-
             bool queryMentionsPiano =
                 title.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
                 author.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
                 title.Contains("钢琴", StringComparison.Ordinal) ||
                 author.Contains("钢琴", StringComparison.Ordinal);
 
-            var candidates = new List<NeteaseCandidate>();
+            string query = string.IsNullOrWhiteSpace(author) ? title : $"{title} {author}";
+            var candidates = await SearchCandidatesAsync(query, title, author, targetDurationMs, queryMentionsPiano, cancellationToken);
 
-            int searchIdx = 0;
-            foreach (var song in songsEl.EnumerateArray())
+            static bool IsDurationAligned(int durMs, int? targetMs) =>
+                targetMs is null or <= 30_000 ||
+                durMs <= 0 ||
+                Math.Abs(durMs - targetMs.Value) <= 5_000;
+
+            bool hasHighConfidenceAligned = candidates.Any(c =>
+                c.Score >= 0.78 && IsDurationAligned(c.DurationMs, targetDurationMs));
+
+            string baseTitle = LyricParser.StripHyphenVersionSuffix(title);
+            if (!hasHighConfidenceAligned &&
+                !string.IsNullOrWhiteSpace(baseTitle) &&
+                !string.Equals(baseTitle, title.Trim(), StringComparison.OrdinalIgnoreCase))
             {
-                int curIdx = searchIdx++;
-                long id = song.TryGetProperty("id", out var idEl) && idEl.TryGetInt64(out long v) ? v : 0;
-                if (id <= 0) continue;
-
-                string sName = song.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
-                string sArtist = ExtractArtists(song);
-                double score = LyricParser.ScoreCandidate(title, author, sName, sArtist);
-                int dt = song.TryGetProperty("dt", out var dtEl) && dtEl.TryGetInt32(out int dtVal) ? dtVal : 0;
-
-                // Penalize pure-piano cover artists when the query did not ask for a piano version
-                bool isUnrequestedPianoArtist = !queryMentionsPiano &&
-                    (sArtist.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
-                     sArtist.Contains("钢琴", StringComparison.Ordinal));
-                if (isUnrequestedPianoArtist)
-                {
-                    score = Math.Max(0.0, score - 0.12);
-                }
-
-                // Retain top-3 duration-aligned cross-script title candidates (e.g. "Byoushinwo Kamu" -> "秒針を噛む")
-                // for downstream lyric-text cross-verification in LyricService.
-                if (score < 0.42 &&
-                    !isUnrequestedPianoArtist &&
-                    curIdx < 3 &&
-                    LyricParser.IsCrossScriptArtist(title, sName) &&
-                    !LyricParser.HasUnrequestedVersionTag(title, sName) &&
-                    targetDurationMs is > 30_000 &&
-                    dt > 0 &&
-                    Math.Abs(dt - targetDurationMs.Value) <= 5_000)
-                {
-                    score = 0.55;
-                }
-
-                if (score < 0.42) continue;
-
-                double rank = score + LyricParser.ComputeDurationAdjustment(dt, targetDurationMs);
-
-                string album = "";
-                string cover = "";
-                if (song.TryGetProperty("al", out var alEl) && alEl.ValueKind == JsonValueKind.Object)
-                {
-                    album = alEl.TryGetProperty("name", out var anEl) ? (anEl.GetString() ?? "") : "";
-                    string pic = alEl.TryGetProperty("picUrl", out var pEl) ? (pEl.GetString() ?? "") : "";
-                    if (pic.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
-                    {
-                        pic = "https://" + pic[7..];
-                    }
-                    cover = pic;
-                }
-
-                candidates.Add(new NeteaseCandidate(id, score, rank, sName, sArtist, album, cover, dt));
+                string fallbackQuery = string.IsNullOrWhiteSpace(author) ? baseTitle : $"{baseTitle} {author}";
+                var fallbackCandidates = await SearchCandidatesAsync(fallbackQuery, title, author, targetDurationMs, queryMentionsPiano, cancellationToken);
+                MergeCandidates(candidates, fallbackCandidates);
             }
 
             if (candidates.Count == 0) return null;
 
-            candidates.Sort((a, b) => b.Rank.CompareTo(a.Rank));
+            candidates.Sort((a, b) =>
+            {
+                int cmp = b.Rank.CompareTo(a.Rank);
+                return cmp != 0 ? cmp : b.Score.CompareTo(a.Score);
+            });
 
             static bool HasTranslation(LyricSearchResult? r) =>
                 r is not null && r.Lines.Any(l => !string.IsNullOrEmpty(l.Translation));
@@ -240,6 +187,132 @@ public sealed class NeteaseLyricSource : ILyricSource
         }
     }
 
+    private static async Task<List<NeteaseCandidate>> SearchCandidatesAsync(
+        string query,
+        string originalTitle,
+        string author,
+        int? targetDurationMs,
+        bool queryMentionsPiano,
+        CancellationToken cancellationToken)
+    {
+        var candidates = new List<NeteaseCandidate>();
+        try
+        {
+            using var form = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["s"] = query,
+                ["type"] = "1",
+                ["limit"] = "8",
+                ["offset"] = "0"
+            });
+
+            using var searchResp = await Http.PostAsync("https://music.163.com/api/cloudsearch/pc", form, cancellationToken);
+            if (!searchResp.IsSuccessStatusCode) return candidates;
+
+            string searchJson = await searchResp.Content.ReadAsStringAsync(cancellationToken);
+            using var searchDoc = JsonDocument.Parse(searchJson);
+            if (!searchDoc.RootElement.TryGetProperty("result", out var resultEl) ||
+                !resultEl.TryGetProperty("songs", out var songsEl) ||
+                songsEl.ValueKind != JsonValueKind.Array)
+            {
+                return candidates;
+            }
+
+            int searchIdx = 0;
+            foreach (var song in songsEl.EnumerateArray())
+            {
+                int curIdx = searchIdx++;
+                long id = song.TryGetProperty("id", out var idEl) && idEl.TryGetInt64(out long v) ? v : 0;
+                if (id <= 0) continue;
+
+                string sName = song.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
+                string sArtist = ExtractArtists(song);
+                double score = LyricParser.ScoreCandidate(originalTitle, author, sName, sArtist);
+                int dt = song.TryGetProperty("dt", out var dtEl) && dtEl.TryGetInt32(out int dtVal) ? dtVal : 0;
+
+                // Penalize pure-piano cover artists when the query did not ask for a piano version
+                bool isUnrequestedPianoArtist = !queryMentionsPiano &&
+                    (sArtist.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+                     sArtist.Contains("钢琴", StringComparison.Ordinal));
+                if (isUnrequestedPianoArtist)
+                {
+                    score = Math.Max(0.0, score - 0.12);
+                }
+
+                // Retain duration-aligned cross-script title candidates (e.g. "Zenzenzense - movie ver." -> "前前前世 (movie ver.)")
+                // for downstream lyric-text / romanization cross-verification in LyricService.
+                bool highArtistMatch = !string.IsNullOrWhiteSpace(author) &&
+                                       LyricParser.ComputeTextSimilarity(author, sArtist) >= 0.80;
+                int maxCrossScriptIdx = highArtistMatch ? 8 : 5;
+                if (score < 0.42 &&
+                    !isUnrequestedPianoArtist &&
+                    curIdx < maxCrossScriptIdx &&
+                    LyricParser.IsCrossScriptArtist(originalTitle, sName) &&
+                    !LyricParser.HasUnrequestedVersionTag(originalTitle, sName) &&
+                    targetDurationMs is > 30_000 &&
+                    dt > 0 &&
+                    Math.Abs(dt - targetDurationMs.Value) <= 5_000)
+                {
+                    score = 0.55;
+                }
+
+                if (score < 0.42) continue;
+
+                double rank = score + LyricParser.ComputeDurationAdjustment(dt, targetDurationMs);
+                if (LyricParser.HasUnrequestedVersionTag(originalTitle, sName))
+                {
+                    rank -= 0.15;
+                }
+
+                string album = "";
+                string cover = "";
+                if (song.TryGetProperty("al", out var alEl) && alEl.ValueKind == JsonValueKind.Object)
+                {
+                    album = alEl.TryGetProperty("name", out var anEl) ? (anEl.GetString() ?? "") : "";
+                    string pic = alEl.TryGetProperty("picUrl", out var pEl) ? (pEl.GetString() ?? "") : "";
+                    if (pic.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                    {
+                        pic = "https://" + pic[7..];
+                    }
+                    cover = pic;
+                }
+
+                candidates.Add(new NeteaseCandidate(id, score, rank, sName, sArtist, album, cover, dt));
+            }
+        }
+        catch { }
+
+        return candidates;
+    }
+
+    private static void MergeCandidates(List<NeteaseCandidate> target, List<NeteaseCandidate> incoming)
+    {
+        if (incoming.Count == 0) return;
+
+        var indexById = new Dictionary<long, int>(target.Count + incoming.Count);
+        for (int i = 0; i < target.Count; i++)
+        {
+            indexById.TryAdd(target[i].Id, i);
+        }
+
+        foreach (var cand in incoming)
+        {
+            if (indexById.TryGetValue(cand.Id, out int idx))
+            {
+                var cur = target[idx];
+                if (cand.Rank > cur.Rank || (Math.Abs(cand.Rank - cur.Rank) < 1e-9 && cand.Score > cur.Score))
+                {
+                    target[idx] = cand;
+                }
+            }
+            else
+            {
+                indexById[cand.Id] = target.Count;
+                target.Add(cand);
+            }
+        }
+    }
+
     private static bool IsSameVersionCandidate(
         string queryTitle,
         NeteaseCandidate primary,
@@ -294,41 +367,88 @@ public sealed class NeteaseLyricSource : ILyricSource
             string? lrc = GetNestedString(root, "lrc", "lyric");
             string? ytlrc = GetNestedString(root, "ytlrc", "lyric");
             string? tlyric = GetNestedString(root, "tlyric", "lyric");
-            string? translation = !string.IsNullOrWhiteSpace(ytlrc) ? ytlrc : tlyric;
             string? yromalrc = GetNestedString(root, "yromalrc", "lyric");
             string? romalrc = GetNestedString(root, "romalrc", "lyric");
-            string? romanization = !string.IsNullOrWhiteSpace(yromalrc) ? yromalrc : romalrc;
 
             List<LyricLine> lines;
             bool isVerbatim = false;
 
             if (!string.IsNullOrWhiteSpace(yrc))
             {
-                lines = LyricParser.ParseYrc(yrc, translation, romanization);
+                lines = LyricParser.ParseYrc(yrc);
                 if (lines.Count > 0)
                 {
                     isVerbatim = true;
                 }
                 else
                 {
-                    lines = LyricParser.ParseLrc(lrc ?? "", translation, romanization);
+                    lines = LyricParser.ParseLrc(lrc ?? "");
                 }
             }
             else if (!string.IsNullOrWhiteSpace(klyric))
             {
-                lines = LyricParser.ParseYrc(klyric, translation, romanization);
+                lines = LyricParser.ParseYrc(klyric);
                 if (lines.Count > 0)
                 {
                     isVerbatim = true;
                 }
                 else
                 {
-                    lines = LyricParser.ParseLrc(lrc ?? "", translation, romanization);
+                    lines = LyricParser.ParseLrc(lrc ?? "");
                 }
             }
             else
             {
-                lines = LyricParser.ParseLrc(lrc ?? "", translation, romanization);
+                lines = LyricParser.ParseLrc(lrc ?? "");
+            }
+
+            if (lines.Count > 0)
+            {
+                // Translation: prefer ytlrc, then fill remaining empty lines from tlyric (strict <= 400ms)
+                if (!string.IsNullOrWhiteSpace(ytlrc))
+                {
+                    LyricParser.AttachTranslations(lines, ytlrc);
+                }
+                if (!string.IsNullOrWhiteSpace(tlyric) &&
+                    !string.Equals(tlyric, ytlrc, StringComparison.Ordinal))
+                {
+                    LyricParser.AttachTranslations(lines, tlyric);
+                }
+
+                // Romanization: when both yromalrc and romalrc exist, prefer whichever matches more lines within <= 400ms,
+                // then fill remaining empty lines from the other track.
+                bool hasYroma = !string.IsNullOrWhiteSpace(yromalrc);
+                bool hasRoma = !string.IsNullOrWhiteSpace(romalrc);
+                if (hasYroma && hasRoma)
+                {
+                    if (string.Equals(yromalrc, romalrc, StringComparison.Ordinal))
+                    {
+                        LyricParser.AttachRomanizations(lines, yromalrc);
+                    }
+                    else
+                    {
+                        int yromaHits = LyricParser.CountRomanizationMatches(lines, yromalrc);
+                        int romaHits = LyricParser.CountRomanizationMatches(lines, romalrc);
+                        if (romaHits > yromaHits)
+                        {
+                            LyricParser.AttachRomanizations(lines, romalrc);
+                            LyricParser.AttachRomanizations(lines, yromalrc);
+                        }
+                        else
+                        {
+                            LyricParser.AttachRomanizations(lines, yromalrc);
+                            LyricParser.AttachRomanizations(lines, romalrc);
+                        }
+                    }
+                }
+                else if (hasYroma)
+                {
+                    LyricParser.AttachRomanizations(lines, yromalrc);
+                }
+                else if (hasRoma)
+                {
+                    LyricParser.AttachRomanizations(lines, romalrc);
+                }
             }
 
             return new LyricSearchResult(

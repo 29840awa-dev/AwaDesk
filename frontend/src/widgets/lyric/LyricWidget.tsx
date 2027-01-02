@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { syncCustomFontFaces } from '../../bridge/customFonts';
 import { ipcClient } from '../../bridge/ipc';
 import type {
   AppConfig,
@@ -13,6 +14,7 @@ import { LyricLineItem, type LyricLineHandle } from './LyricLine';
 import { useSpringScroll } from './useSpringScroll';
 
 const DEFAULT_LYRIC_STYLE: LyricStyleConfig = {
+  layoutMode: 'horizontal',
   primaryFont: 'Microsoft YaHei UI',
   fallbackFont: 'Segoe UI',
   fontSize: 'extraSmall',
@@ -25,13 +27,14 @@ const DEFAULT_LYRIC_STYLE: LyricStyleConfig = {
   currentLyricEnhanced: true,
   showTranslation: true,
   subLineMode: 'translation',
+  romaOnlyActiveLine: false,
   showTitleWhenNoLyric: true,
   hideOnPause: false,
   topFadeRange: 16,
   bottomFadeRange: 16,
   lyricBaseOpacity: 0.5,
-  subLineFontSize: 0.62,
-  subLineOpacity: 0.78,
+  subLineFontSize: 0.72,
+  subLineOpacity: 0.86,
   colorMode: 'auto',
   customColor: 'rgba(255, 255, 255, 1)',
   customShadowColor: 'rgba(0, 0, 0, 0.78)',
@@ -82,7 +85,7 @@ export const LyricWidget: React.FC = () => {
   const [scrollFocusIndex, setScrollFocusIndex] = useState(-1);
   const [isActiveEnding, setIsActiveEnding] = useState(false);
   const [interludeAfterIndex, setInterludeAfterIndex] = useState<number | null>(null);
-  const [targetScrollY, setTargetScrollY] = useState(0);
+  const [targetScroll, setTargetScroll] = useState(0);
   const [docVersion, setDocVersion] = useState(0);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -134,6 +137,9 @@ export const LyricWidget: React.FC = () => {
       ensureRafRef.current?.();
     });
     const unsubLum = ipcClient.subscribe('sensor:luminance', (l) => setLuminance(l));
+    const unsubCustomFonts = ipcClient.subscribe('fonts:custom', (payload) => {
+      syncCustomFontFaces(payload?.fonts ?? []);
+    });
     const unsubPlayback = ipcClient.subscribe('music:playback', (pb: PlaybackClockPayload) => {
       const nowPerf = performance.now();
       const prev = clockRef.current;
@@ -179,11 +185,13 @@ export const LyricWidget: React.FC = () => {
       unsubTrack();
       unsubLyrics();
       unsubLum();
+      unsubCustomFonts();
       unsubPlayback();
     };
   }, []);
 
   const styleCfg = config?.lyric ?? DEFAULT_LYRIC_STYLE;
+  const isVertical = styleCfg.layoutMode === 'vertical';
   const widgetCfg = config?.widgets?.lyric;
   const isUnlocked = widgetCfg ? !widgetCfg.locked : false;
   const fontSizePx = resolveFontSizePx(styleCfg.fontSize);
@@ -374,11 +382,40 @@ export const LyricWidget: React.FC = () => {
     };
   }, [lyricDoc.hasLyrics, lines]);
 
-  // Compute vertical target position to center scroll-focused line (or active interlude dots) in viewport
+  // Compute target position (Y for horizontal, X for vertical) to center focused line or active interlude dots
   const recomputeTargetScroll = useCallback(() => {
     const container = containerRef.current;
     if (!container || lines.length === 0) {
-      setTargetScrollY(0);
+      setTargetScroll(0);
+      return;
+    }
+
+    if (isVertical) {
+      const viewportW = container.clientWidth;
+      const anchorX = viewportW * 0.54;
+
+      if (
+        interludeAfterIndex !== null &&
+        interludeAfterIndex >= 0 &&
+        interludeAfterIndex === activeIndex
+      ) {
+        const dotsEl = interludeWrapRefs.current[interludeAfterIndex];
+        if (dotsEl) {
+          const dotsCenterX = dotsEl.offsetLeft + dotsEl.offsetWidth / 2;
+          setTargetScroll(anchorX - dotsCenterX);
+          return;
+        }
+      }
+
+      const focusIndex = scrollFocusIndex >= 0 ? Math.min(lines.length - 1, scrollFocusIndex) : 0;
+      const lineEl = lineWrapperRefs.current[focusIndex];
+      if (!lineEl) {
+        setTargetScroll(0);
+        return;
+      }
+
+      const centerX = lineEl.offsetLeft + lineEl.offsetWidth / 2;
+      setTargetScroll(anchorX - centerX);
       return;
     }
 
@@ -394,7 +431,7 @@ export const LyricWidget: React.FC = () => {
       const dotsEl = interludeWrapRefs.current[interludeAfterIndex];
       if (dotsEl) {
         const dotsCenter = dotsEl.offsetTop + dotsEl.offsetHeight / 2;
-        setTargetScrollY(anchorY - dotsCenter);
+        setTargetScroll(anchorY - dotsCenter);
         return;
       }
     }
@@ -402,23 +439,26 @@ export const LyricWidget: React.FC = () => {
     const focusIndex = scrollFocusIndex >= 0 ? Math.min(lines.length - 1, scrollFocusIndex) : 0;
     const lineEl = lineWrapperRefs.current[focusIndex];
     if (!lineEl) {
-      setTargetScrollY(anchorY);
+      setTargetScroll(anchorY);
       return;
     }
 
     const lineCenter = lineEl.offsetTop + lineEl.offsetHeight / 2;
-    setTargetScrollY(anchorY - lineCenter);
-  }, [activeIndex, scrollFocusIndex, interludeAfterIndex, lines.length]);
+    setTargetScroll(anchorY - lineCenter);
+  }, [isVertical, activeIndex, scrollFocusIndex, interludeAfterIndex, lines.length]);
 
   useLayoutEffect(() => {
     recomputeTargetScroll();
   }, [
     recomputeTargetScroll,
+    isVertical,
     interludeAfterIndex,
     fontSizePx,
     styleCfg.showTranslation,
     styleCfg.subLineMode,
     styleCfg.subLineFontSize,
+    styleCfg.boldEnabled,
+    styleCfg.primaryFont,
   ]);
 
   useEffect(() => {
@@ -432,13 +472,14 @@ export const LyricWidget: React.FC = () => {
   useSpringScroll(
     lineWrapperRefs,
     interludeWrapRefs,
-    targetScrollY,
+    targetScroll,
     scrollFocusIndex,
     interludeAfterIndex,
     lines.length,
     docVersion,
     {
       enabled: styleCfg.springAnimationEnabled,
+      axis: isVertical ? 'x' : 'y',
       stiffness: 66,
       damping: 13.0,
       mass: 1.0,
@@ -469,6 +510,20 @@ export const LyricWidget: React.FC = () => {
   }, [styleCfg.primaryFont, styleCfg.fallbackFont, styleCfg.colorMode, styleCfg.customColor, styleCfg.customShadowColor]);
 
   const maskStyle = useMemo<React.CSSProperties>(() => {
+    if (isVertical) {
+      const leftPct = Math.max(12, Math.min(36, styleCfg.bottomFadeRange));
+      const rightPct = Math.max(12, Math.min(42, styleCfg.topFadeRange + 6));
+      const grad = `linear-gradient(to right, transparent 0%, rgba(0, 0, 0, 0.22) 10%, black ${leftPct}%, black ${100 - rightPct}%, transparent 100%)`;
+      return {
+        WebkitMaskImage: grad,
+        maskImage: grad,
+        paddingTop: '0px',
+        paddingBottom: '0px',
+        paddingLeft: '0px',
+        paddingRight: '0px',
+      };
+    }
+
     const topPct = Math.max(30, Math.min(48, styleCfg.topFadeRange + 14));
     const bottomPct = Math.max(0, Math.min(35, styleCfg.bottomFadeRange));
     const grad = `linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.22) 12%, black ${topPct}%, black ${100 - bottomPct}%, transparent 100%)`;
@@ -478,7 +533,7 @@ export const LyricWidget: React.FC = () => {
       paddingLeft: '46px',
       paddingRight: '46px',
     };
-  }, [styleCfg.topFadeRange, styleCfg.bottomFadeRange]);
+  }, [isVertical, styleCfg.topFadeRange, styleCfg.bottomFadeRange]);
 
   const handleDragMouseDown = (e: React.MouseEvent) => {
     if (!isUnlocked || e.button !== 0) return;
@@ -490,7 +545,7 @@ export const LyricWidget: React.FC = () => {
 
   return (
     <div
-      className={`lyric-root ${themeClass} ${isUnlocked ? 'is-unlocked' : ''} ${shouldHideOnPause ? 'is-hidden-pause' : ''}`}
+      className={`lyric-root ${themeClass} ${isVertical ? 'is-vertical' : ''} ${isUnlocked ? 'is-unlocked' : ''} ${shouldHideOnPause ? 'is-hidden-pause' : ''}`}
       style={rootStyle}
       onMouseDown={handleDragMouseDown}
     >
@@ -500,11 +555,11 @@ export const LyricWidget: React.FC = () => {
         </div>
       )}
 
-      <div ref={containerRef} className="lyric-viewport" style={maskStyle}>
+      <div ref={containerRef} className={`lyric-viewport ${isVertical ? 'is-vertical' : ''}`} style={maskStyle}>
         {!track.hasSong ? (
           <div className="lyric-empty-state" />
         ) : lyricDoc.hasLyrics && lines.length > 0 ? (
-          <div ref={trackRef} className="lyric-track">
+          <div ref={trackRef} className={`lyric-track ${isVertical ? 'is-vertical' : ''}`}>
             {interludeSlots.has(-1) && (
               <div
                 key={`interlude-intro-${docVersion}`}
@@ -521,6 +576,7 @@ export const LyricWidget: React.FC = () => {
                   }}
                   visible={interludeAfterIndex === -1}
                   align={styleCfg.textAlign}
+                  vertical={isVertical}
                 />
               </div>
             )}
@@ -552,6 +608,7 @@ export const LyricWidget: React.FC = () => {
                       distance={distance}
                       styleConfig={styleCfg}
                       fontSizePx={fontSizePx}
+                      isVertical={isVertical}
                     />
                   </div>
                   {interludeSlots.has(index) && (
@@ -569,6 +626,7 @@ export const LyricWidget: React.FC = () => {
                         }}
                         visible={interludeAfterIndex === index}
                         align={styleCfg.textAlign}
+                        vertical={isVertical}
                       />
                     </div>
                   )}
@@ -577,7 +635,10 @@ export const LyricWidget: React.FC = () => {
             })}
           </div>
         ) : (
-          <div className="lyric-fallback-wrap" style={{ textAlign: styleCfg.textAlign }}>
+          <div
+            className={`lyric-fallback-wrap ${isVertical ? 'is-vertical' : ''}`}
+            style={{ textAlign: styleCfg.textAlign }}
+          >
             {styleCfg.showTitleWhenNoLyric && (
               <div className="lyric-fallback-title" style={{ fontSize: `${fontSizePx + 1}px` }}>
                 {track.title}

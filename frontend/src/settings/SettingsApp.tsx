@@ -8,12 +8,14 @@ import {
   Sparkles,
   Wrench,
 } from 'lucide-react';
+import { syncCustomFontFaces } from '../bridge/customFonts';
 import { ipcClient } from '../bridge/ipc';
 import type {
   AppConfig,
   AudioDeviceInfo,
   AudioSensorPayload,
   BluetoothBatteryPayload,
+  ImportedFontInfo,
   LuminancePayload,
   LyricDocument,
   MonitorInfo,
@@ -25,6 +27,7 @@ import type {
 import { CardsTab } from './CardsTab';
 import { LyricTab } from './LyricTab';
 import { MusicTab } from './MusicTab';
+import { OnboardingWizard } from './OnboardingWizard';
 import { SystemTab } from './SystemTab';
 import './settings.css';
 
@@ -55,7 +58,7 @@ const TABS: Array<{
     id: 'music',
     label: '词源与时间轴',
     pageTitle: '时间轴校准与音乐词源',
-    pageDesc: '单曲与全局偏移校准、双引擎音乐源切换、歌词源优先级排序与缓存清理',
+    pageDesc: '单曲与全局偏移校准、主流播放器与酷我自动接管、歌词源优先级排序与缓存清理',
     icon: Sliders,
   },
   {
@@ -69,6 +72,7 @@ const TABS: Array<{
 
 export const SettingsApp: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>('cards');
+  const [showOnboarding, setShowOnboarding] = useState(false);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [track, setTrack] = useState<TrackInfo>({
     hasSong: false,
@@ -118,6 +122,7 @@ export const SettingsApp: React.FC = () => {
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [systemInfo, setSystemInfo] = useState<SettingsSystemInfo | null>(null);
+  const [importedFonts, setImportedFonts] = useState<ImportedFontInfo[]>([]);
   const [toast, setToast] = useState<{ ok: boolean; message: string } | null>(null);
 
   const debounceTimerRef = useRef<number | null>(null);
@@ -153,6 +158,11 @@ export const SettingsApp: React.FC = () => {
       ipcClient.subscribe('audio:devices', (d) => setAudioDevices(d.devices || [])),
       ipcClient.subscribe('display:monitors', (d) => setMonitors(d.monitors || [])),
       ipcClient.subscribe('settings:systemInfo', (info) => setSystemInfo(info)),
+      ipcClient.subscribe('fonts:custom', (payload) => {
+        const list = payload?.fonts ?? [];
+        setImportedFonts(list);
+        syncCustomFontFaces(list);
+      }),
       ipcClient.subscribe('settings:actionResult', (res: SettingsActionResult) => {
         showToast(res.message, res.ok);
       }),
@@ -197,7 +207,41 @@ export const SettingsApp: React.FC = () => {
     []
   );
 
+  const handleFinishOnboarding = useCallback(() => {
+    handleUpdateConfig((draft) => {
+      draft.general.onboardingCompleted = true;
+    });
+    setShowOnboarding(false);
+  }, [handleUpdateConfig]);
+
+  const isOnboardingVisible = Boolean(
+    config && (config.general.onboardingCompleted === false || showOnboarding)
+  );
+
   const currentTabMeta = TABS.find((t) => t.id === activeTab) ?? TABS[0];
+
+  if (isOnboardingVisible && config) {
+    return (
+      <div className="settings-shell">
+        <OnboardingWizard
+          config={config}
+          installedFonts={systemInfo?.installedFonts ?? []}
+          onUpdateConfig={handleUpdateConfig}
+          onFinish={handleFinishOnboarding}
+        />
+        {toast && (
+          <div className={`st-toast ${toast.ok ? '' : 'is-error'}`} role="status">
+            {toast.ok ? (
+              <CheckCircle2 size={15} color="#5cd69b" />
+            ) : (
+              <AlertCircle size={15} color="#ef6b6b" />
+            )}
+            <span>{toast.message}</span>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="settings-shell">
@@ -256,14 +300,14 @@ export const SettingsApp: React.FC = () => {
             <div className="st-sidebar-artist">
               {track.hasSong
                 ? `${playback.isPaused ? '已暂停 · ' : ''}${track.author || '未知歌手'}`
-                : 'Spotify / 酷我双引擎'}
+                : '主流播放器 / 酷我自动接管'}
             </div>
           </div>
         </div>
 
         <div className="st-sidebar-foot">
           <span className="st-live-dot">实时生效</span>
-          <span>v{systemInfo?.appVersion || '0.3.0'}</span>
+          <span>v{systemInfo?.appVersion || '1.2.0'}</span>
         </div>
       </aside>
 
@@ -297,6 +341,7 @@ export const SettingsApp: React.FC = () => {
               config={config}
               luminance={luminance}
               installedFonts={systemInfo?.installedFonts ?? []}
+              importedFonts={importedFonts}
               onUpdateConfig={handleUpdateConfig}
             />
           ) : activeTab === 'music' ? (
@@ -314,6 +359,7 @@ export const SettingsApp: React.FC = () => {
               audioDevices={audioDevices}
               systemInfo={systemInfo}
               onRefreshDevices={() => ipcClient.send('audio:listDevices')}
+              onOpenOnboarding={() => setShowOnboarding(true)}
               onUpdateConfig={handleUpdateConfig}
             />
           )}

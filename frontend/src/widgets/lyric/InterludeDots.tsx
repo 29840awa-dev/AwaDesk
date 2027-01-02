@@ -7,11 +7,14 @@ export interface InterludeDotsHandle {
 interface InterludeDotsProps {
   visible: boolean;
   align: 'left' | 'center' | 'right';
+  vertical?: boolean;
 }
 
 export const InterludeDots = React.forwardRef<InterludeDotsHandle, InterludeDotsProps>(
-  ({ visible, align }, ref) => {
+  ({ visible, align, vertical = false }, ref) => {
     const dotRefs = useRef<(HTMLSpanElement | null)[]>([null, null, null]);
+    const verticalRef = useRef(vertical);
+    verticalRef.current = vertical;
 
     useImperativeHandle(ref, () => ({
       setProgress(progress: number, isPaused: boolean) {
@@ -24,6 +27,7 @@ export const InterludeDots = React.forwardRef<InterludeDotsHandle, InterludeDots
         const tailScale = 1 - tailEase * 0.28;
         const tailOpacity = 1 - tailEase * 0.24;
         const motionDamp = 1 - tailEase;
+        const isVert = verticalRef.current;
 
         for (let i = 0; i < 3; i++) {
           const el = dotRefs.current[i];
@@ -37,14 +41,16 @@ export const InterludeDots = React.forwardRef<InterludeDotsHandle, InterludeDots
           const breathe = isPaused
             ? 0
             : Math.sin(nowSec * 2.7 - i * 0.85) * 0.09 * (0.35 + local * 0.65) * motionDamp;
-          const floatY = isPaused
+          const floatDelta = isPaused
             ? 0
             : Math.sin(nowSec * 2.1 - i * 0.9) * 1.2 * (0.4 + local * 0.6) * motionDamp;
 
           const scale = (0.76 + local * 0.30 + breathe) * tailScale;
           const opacity = (0.26 + local * 0.72) * tailOpacity;
 
-          el.style.transform = `translate3d(0, ${floatY.toFixed(2)}px, 0) scale(${scale.toFixed(3)})`;
+          el.style.transform = isVert
+            ? `translate3d(${floatDelta.toFixed(2)}px, 0, 0) scale(${scale.toFixed(3)})`
+            : `translate3d(0, ${floatDelta.toFixed(2)}px, 0) scale(${scale.toFixed(3)})`;
           el.style.opacity = opacity.toFixed(3);
         }
       },
@@ -52,12 +58,21 @@ export const InterludeDots = React.forwardRef<InterludeDotsHandle, InterludeDots
 
     const justify =
       align === 'left' ? 'flex-start' : align === 'right' ? 'flex-end' : 'center';
-    const transformOrigin =
-      align === 'left' ? 'left center' : align === 'right' ? 'right center' : 'center center';
+    const transformOrigin = vertical
+      ? align === 'left'
+        ? 'center top'
+        : align === 'right'
+          ? 'center bottom'
+          : 'center center'
+      : align === 'left'
+        ? 'left center'
+        : align === 'right'
+          ? 'right center'
+          : 'center center';
 
     return (
       <div
-        className={`interlude-dots-wrap ${visible ? 'is-visible' : ''}`}
+        className={`interlude-dots-wrap ${vertical ? 'is-vertical' : ''} ${visible ? 'is-visible' : ''}`}
         style={{ justifyContent: justify, transformOrigin }}
         aria-hidden={!visible}
       >

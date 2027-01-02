@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
@@ -75,38 +74,6 @@ public sealed class KuwoMusicProvider : IMusicProvider, IMediaControlProvider
         catch
         {
             _enumerator = null;
-        }
-    }
-
-    public static bool TryAutoLaunchKuwo(string exePath)
-    {
-        try
-        {
-            if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
-                return false;
-
-            var existing = Process.GetProcessesByName("kwmusic");
-            try
-            {
-                if (existing.Length > 0) return true;
-            }
-            finally
-            {
-                foreach (var p in existing) p.Dispose();
-            }
-
-            string? workDir = Path.GetDirectoryName(exePath);
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = exePath,
-                WorkingDirectory = Directory.Exists(workDir) ? workDir : AppDomain.CurrentDomain.BaseDirectory,
-                UseShellExecute = true
-            });
-            return true;
-        }
-        catch
-        {
-            return false;
         }
     }
 

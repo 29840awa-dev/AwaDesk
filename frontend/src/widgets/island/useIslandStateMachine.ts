@@ -3,6 +3,7 @@ import type {
   AudioSensorPayload,
   BluetoothBatteryPayload,
   IslandConfig,
+  IslandLayoutDensity,
   TrackInfo,
 } from '../../bridge/types';
 
@@ -33,6 +34,11 @@ export const DEFAULT_ISLAND_CONFIG: IslandConfig = {
   notifyOnVolumeChange: true,
   notifyOnBluetooth: true,
   showMediaControls: true,
+  layoutDensity: 'spacious',
+  positionMode: 'top',
+  freeAnchorX: null,
+  freeAnchorY: null,
+  topEdgeTriggerOnly: false,
 };
 
 const PAUSE_SLEEP_MS = 8000;
@@ -51,21 +57,39 @@ const TOAST_DURATION_MS: Record<IslandToastKind, number> = {
 
 export function getIslandTargetDimensions(
   state: IslandVisualState,
-  showMediaControls: boolean
+  showMediaControls: boolean,
+  density: IslandLayoutDensity = 'spacious'
 ): { width: number; height: number } {
+  if (density === 'compact') {
+    switch (state) {
+      case 'idle':
+        return { width: 124, height: 28 };
+      case 'compact':
+        return { width: 216, height: 34 };
+      case 'toast:track':
+        return { width: 320, height: 52 };
+      case 'toast:battery':
+        return { width: 300, height: 48 };
+      case 'toast:volume':
+        return { width: 280, height: 44 };
+      case 'expanded':
+        return { width: 576, height: showMediaControls ? 188 : 144 };
+    }
+  }
+
   switch (state) {
     case 'idle':
-      return { width: 124, height: 28 };
+      return { width: 136, height: 28 };
     case 'compact':
-      return { width: 216, height: 34 };
+      return { width: 256, height: 32 };
     case 'toast:track':
-      return { width: 320, height: 52 };
+      return { width: 352, height: 54 };
     case 'toast:battery':
-      return { width: 300, height: 48 };
+      return { width: 324, height: 48 };
     case 'toast:volume':
-      return { width: 280, height: 44 };
+      return { width: 300, height: 44 };
     case 'expanded':
-      return { width: 576, height: showMediaControls ? 188 : 144 };
+      return { width: 688, height: showMediaControls ? 230 : 178 };
   }
 }
 

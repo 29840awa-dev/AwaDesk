@@ -1,11 +1,12 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Database,
-  FolderOpen,
-  Play,
+  HardDrive,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -16,9 +17,11 @@ import type {
   LyricDocument,
   PlaybackClockPayload,
   SettingsSystemInfo,
+  SmtcSessionSnapshot,
   TrackInfo,
 } from '../bridge/types';
 import { ipcClient } from '../bridge/ipc';
+import { getPlayerDisplayName, NATIVE_SUPPORTED_PLAYERS } from '../bridge/playerMeta';
 import { SectionCard, SettingRow, SliderRow, ToggleSwitch } from './components';
 
 interface MusicTabProps {
@@ -40,19 +43,19 @@ const SOURCE_META: Record<string, { name: string; desc: string }> = {
 const PROVIDERS: Array<{ id: string; title: string; desc: string; tag?: string }> = [
   {
     id: 'auto',
-    title: '双引擎自动切换',
-    desc: '同时监听 Spotify (SMTC) 与酷我音乐，谁在播放自动切到谁',
+    title: '自动识别（推荐）',
+    desc: '自动识别所有主流桌面音乐播放器 (SMTC) 与酷我旧版，谁在播放自动接管',
     tag: '推荐',
   },
   {
-    id: 'spotify',
-    title: '仅 Spotify (SMTC)',
-    desc: '通过 Windows SMTC 获取精确时间轴与高清封面，忽略酷我',
+    id: 'smtc',
+    title: '仅主流播放器 (SMTC)',
+    desc: '通过 Windows SMTC 接入网易云、QQ、酷狗、汽水、Spotify、Apple Music 等，忽略酷我旧版',
   },
   {
     id: 'kuwo',
-    title: '仅酷我音乐',
-    desc: '仅监听酷我音乐桌面端窗口与 CoreAudio 音频会话',
+    title: '仅酷我旧版',
+    desc: '仅监听老版酷我音乐桌面端窗口与 CoreAudio 音频会话',
   },
 ];
 
@@ -67,6 +70,11 @@ function formatOffset(ms: number): string {
   return ms > 0 ? `+${ms} ms` : `${ms} ms`;
 }
 
+function normalizeProviderMode(provider: string | undefined): string {
+  const norm = (provider || 'auto').trim().toLowerCase();
+  return norm === 'spotify' ? 'smtc' : norm;
+}
+
 export const MusicTab: React.FC<MusicTabProps> = ({
   config,
   track,
@@ -75,10 +83,41 @@ export const MusicTab: React.FC<MusicTabProps> = ({
   systemInfo,
   onUpdateConfig,
 }) => {
+  const [showSmtcDiag, setShowSmtcDiag] = useState(false);
+  const [smtcSessions, setSmtcSessions] = useState<SmtcSessionSnapshot[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
+
+  useEffect(() => {
+    const unsub = ipcClient.subscribe('music:smtcSessions', (payload) => {
+      setSmtcSessions(payload.sessions || []);
+      setLoadingSessions(false);
+    });
+    return () => unsub();
+  }, []);
+
+  const refreshSmtcSessions = () => {
+    setLoadingSessions(true);
+    ipcClient.send('music:getSmtcSessions');
+  };
+
+  const toggleSmtcDiag = () => {
+    const next = !showSmtcDiag;
+    setShowSmtcDiag(next);
+    if (next) {
+      refreshSmtcSessions();
+    }
+  };
+
   const songOffsetMs =
     typeof playback.songOffsetMs === 'number'
       ? playback.songOffsetMs
       : playback.offsetMs - config.lyric.globalOffsetMs;
+
+  const activeProviderMode = normalizeProviderMode(config.music.provider);
+  const activeSourceId = (track.source || '').trim().toLowerCase();
+  const detectedPlayerName = track.hasSong
+    ? getPlayerDisplayName(activeSourceId, '未知播放器')
+    : '';
 
   const movePriority = (index: number, delta: -1 | 1) => {
     const target = index + delta;
@@ -195,12 +234,21 @@ export const MusicTab: React.FC<MusicTabProps> = ({
       {/* Music Engine Mode */}
       <SectionCard
         title="音乐播放源引擎"
-        subtitle="切换实时生效，无需重启 AwaDesk"
+        subtitle="通用主流音乐播放器 SMTC 引擎 + 酷我旧版兼容，切换实时生效"
         icon={<Radio size={16} color="#e0a458" />}
+        right={
+          detectedPlayerName ? (
+            <span className="st-badge st-badge-ok">当前已识别：{detectedPlayerName}</span>
+          ) : (
+            <span className="st-badge" style={{ background: 'var(--st-elevated)', color: 'var(--st-subtext)' }}>
+              等待音乐播放
+            </span>
+          )
+        }
       >
         <div className="st-grid-3">
           {PROVIDERS.map((p) => {
-            const active = (config.music.provider || 'auto').toLowerCase() === p.id;
+            const active = activeProviderMode === p.id;
             return (
               <button
                 key={p.id}
@@ -221,6 +269,160 @@ export const MusicTab: React.FC<MusicTabProps> = ({
             );
           })}
         </div>
+
+        <div className="st-divider" />
+
+        <SettingRow
+          title="兼容浏览器网页音乐（Chrome / Edge 等）"
+          description="默认关闭以防刷 B 站、抖音或网页视频误触发；开启后放行非视频类浏览器音乐会话（网页版网易云、QQ 音乐、YouTube Music 等）"
+        >
+          <ToggleSwitch
+            checked={Boolean(config.music.allowBrowserSmtc)}
+            onChange={(next) =>
+              onUpdateConfig((d) => {
+                d.music.allowBrowserSmtc = next;
+              })
+            }
+          />
+        </SettingRow>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ fontSize: 12, color: 'var(--st-subtext)' }}>
+              已原生支持的主流播放器（严格屏蔽微信、QQ、钉钉、PotPlayer、VLC 等非音乐软件）
+            </span>
+            <button
+              type="button"
+              className="st-btn st-btn-sm"
+              onClick={toggleSmtcDiag}
+            >
+              {showSmtcDiag ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+              SMTC 会话排查
+            </button>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {NATIVE_SUPPORTED_PLAYERS.map((item) => {
+              const isCurrent = track.hasSong && item.sourceIds.includes(activeSourceId);
+              return (
+                <span
+                  key={item.label}
+                  className={`st-badge ${isCurrent ? 'st-badge-gold' : ''}`}
+                  style={
+                    isCurrent
+                      ? undefined
+                      : {
+                          background: 'var(--st-elevated)',
+                          color: 'var(--st-subtext)',
+                          border: '1px solid var(--st-border)',
+                        }
+                  }
+                >
+                  {item.label}
+                </span>
+              );
+            })}
+            <span
+              className="st-badge"
+              style={{
+                background: 'var(--st-elevated)',
+                color: 'var(--st-muted)',
+                border: '1px solid var(--st-border)',
+              }}
+            >
+              Qobuz / Cider / HyPlayer / Salt Player 等
+            </span>
+          </div>
+        </div>
+
+        {showSmtcDiag && (
+          <div
+            style={{
+              marginTop: 4,
+              padding: '10px 12px',
+              borderRadius: 10,
+              background: 'var(--st-elevated)',
+              border: '1px solid var(--st-border)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>当前 Windows SMTC 活跃会话</span>
+              <button
+                type="button"
+                className="st-btn st-btn-sm"
+                disabled={loadingSessions}
+                onClick={refreshSmtcSessions}
+              >
+                <RefreshCw size={12} />
+                {loadingSessions ? '刷新中...' : '刷新'}
+              </button>
+            </div>
+            {smtcSessions.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--st-muted)' }}>
+                当前未检测到 Windows SMTC 会话（老版酷我 9.3.9.0 走传统窗口引擎，不经过 SMTC）
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {smtcSessions.map((s, idx) => (
+                  <div
+                    key={`${s.aumid}-${idx}`}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      padding: '6px 8px',
+                      borderRadius: 8,
+                      background: 'rgba(0,0,0,0.2)',
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div
+                        className="st-selectable"
+                        style={{
+                          fontWeight: 600,
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                        }}
+                        title={s.aumid}
+                      >
+                        {s.displayName ? `${s.displayName} (${s.aumid})` : s.aumid}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          color: 'var(--st-subtext)',
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {s.title || '（无曲目元数据）'} · 状态：{s.status}
+                      </div>
+                    </div>
+                    <span
+                      className={`st-badge ${s.isRecognized ? 'st-badge-ok' : ''}`}
+                      style={
+                        s.isRecognized
+                          ? undefined
+                          : {
+                              background: 'rgba(255,255,255,0.06)',
+                              color: 'var(--st-muted)',
+                            }
+                      }
+                    >
+                      {s.isRecognized ? '已放行' : '已忽略'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </SectionCard>
 
       {/* Lyric Source Priority */}
@@ -273,59 +475,14 @@ export const MusicTab: React.FC<MusicTabProps> = ({
         </div>
       </SectionCard>
 
-      {/* Kuwo Integration & Cache */}
+      {/* Local Lyric Cache */}
       <SectionCard
-        title="酷我音乐联动与本地词库缓存"
-        subtitle="缓存版本 v13，含跨时长母带对齐与单曲偏移持久化"
-        icon={<FolderOpen size={16} color="#e0a458" />}
+        title="本地歌词缓存"
+        subtitle="缓存版本 v18，含跨时长母带对齐与单曲偏移持久化"
+        icon={<HardDrive size={16} color="#e0a458" />}
       >
-        <SettingRow title="启动 AwaDesk 时自动打开酷我音乐" description="启动后延迟 1.5 秒静默拉起，避免与界面抢占 I/O">
-          <ToggleSwitch
-            checked={config.music.autoLaunchKuwo}
-            onChange={(next) =>
-              onUpdateConfig((d) => {
-                d.music.autoLaunchKuwo = next;
-              })
-            }
-          />
-        </SettingRow>
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <div className="st-row-title">酷我音乐可执行文件路径</div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <input
-              type="text"
-              className="st-input"
-              style={{ flex: 1 }}
-              value={config.music.kuwoExePath}
-              onChange={(e) =>
-                onUpdateConfig((d) => {
-                  d.music.kuwoExePath = e.target.value;
-                }, true)
-              }
-            />
-            <button
-              type="button"
-              className="st-btn"
-              onClick={() => ipcClient.send('app:pickKuwoExe')}
-            >
-              浏览...
-            </button>
-            <button
-              type="button"
-              className="st-btn st-btn-primary"
-              onClick={() => ipcClient.send('app:launchKuwo')}
-            >
-              <Play size={13} />
-              立即启动
-            </button>
-          </div>
-        </div>
-
-        <div className="st-divider" />
-
         <SettingRow
-          title="本地歌词缓存"
+          title="歌词缓存统计"
           description={
             systemInfo
               ? `当前已缓存 ${systemInfo.cacheFileCount} 首曲目 · 共 ${formatBytes(

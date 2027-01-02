@@ -58,6 +58,14 @@ public sealed record TrackEarlyMeta(
     string CoverUrl,
     int DurationMs);
 
+public sealed record SmtcSessionSnapshot(
+    string Aumid,
+    string Status,
+    string Title,
+    bool IsRecognized,
+    string SourceId = "",
+    string DisplayName = "");
+
 public sealed record LyricSearchResult(
     string Source,
     string MatchedTitle,
@@ -71,7 +79,7 @@ public sealed record LyricSearchResult(
 
 public sealed class LyricCacheEntry
 {
-    public const int CurrentSchemaVersion = 16;
+    public const int CurrentSchemaVersion = 18;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public string Title { get; set; } = "";

@@ -689,6 +689,8 @@ public sealed class LyricService
             .FirstOrDefault();
 
         var effectiveScores = new Dictionary<LyricSearchResult, double>(candidates.Count, ReferenceEqualityComparer.Instance);
+        var promotedCrossScriptPeers = new List<LyricSearchResult>();
+
         foreach (var c in candidates)
         {
             double eff = c.Score;
@@ -713,6 +715,7 @@ public sealed class LyricService
                     if (verifiedByLyrics || verifiedByStrictDurationVerbatim)
                     {
                         eff = Math.Max(c.Score, 0.92);
+                        promotedCrossScriptPeers.Add(c);
                     }
                 }
                 else if (LyricParser.IsCrossScriptArtist(queryTitle, c.MatchedTitle) &&
@@ -720,12 +723,47 @@ public sealed class LyricService
                          !ReferenceEquals(c, referenceOriginal) &&
                          LyricParser.AreSameSongLyrics(referenceOriginal.Lines, c.Lines))
                 {
-                    // Dual cross-script (romanized title + artist, e.g. "Byoushinwo Kamu - ZUTOMAYO" vs "秒針を噛む - ずっと真夜中でいいのに。"):
-                    // strictly require lyric-body cross-verification against referenceOriginal to guarantee zero false positives.
+                    // Cross-script title (including same-artist e.g. "Zenzenzense - movie ver. / RADWIMPS" -> "前前前世 (movie ver.) / RADWIMPS"
+                    // and dual cross-script e.g. "Byoushinwo Kamu - ZUTOMAYO" -> "秒針を噛む - ずっと真夜中でいいのに。"):
+                    // verified via lyric-body or Latin-text <-> Romanization comparison against referenceOriginal.
                     eff = Math.Max(c.Score, 0.92);
+                    promotedCrossScriptPeers.Add(c);
                 }
             }
             effectiveScores[c] = eff;
+        }
+
+        // Second pass: transitively verify remaining cross-script domestic peers (e.g. verbatim Kugou KRC without romanization)
+        // against a Pass-1 verified original-script peer (e.g. NetEase Japanese LRC+translation+romanization verified against LRCLIB romaji).
+        if (promotedCrossScriptPeers.Count > 0)
+        {
+            foreach (var c in candidates)
+            {
+                if (effectiveScores[c] >= 0.92 ||
+                    c.Lines.Count < 6 ||
+                    LyricParser.HasUnrequestedVersionTag(queryTitle, c.MatchedTitle) ||
+                    !IsDurationAligned(c))
+                {
+                    continue;
+                }
+
+                if (!LyricParser.IsCrossScriptArtist(queryTitle, c.MatchedTitle) &&
+                    !(LyricParser.IsCrossScriptArtist(queryAuthor, c.MatchedArtist) &&
+                      LyricParser.ComputeTextSimilarity(queryTitle, c.MatchedTitle) >= 0.90))
+                {
+                    continue;
+                }
+
+                foreach (var peer in promotedCrossScriptPeers)
+                {
+                    if (!ReferenceEquals(c, peer) &&
+                        LyricParser.AreSameSongLyrics(peer.Lines, c.Lines))
+                    {
+                        effectiveScores[c] = Math.Max(effectiveScores[c], 0.92);
+                        break;
+                    }
+                }
+            }
         }
         double GetEffectiveScore(LyricSearchResult c) => effectiveScores[c];
 
@@ -778,6 +816,7 @@ public sealed class LyricService
                 else if (c.Lines.Count > 0) rank += 0.10;
                 if (c.IsVerbatim && c.Lines.Count >= 3 && effScore >= 0.75 && !hasUnrequestedTag) rank += 0.16;
                 if (c.Lines.Any(l => !string.IsNullOrEmpty(l.Translation))) rank += 0.05;
+                if (c.Lines.Any(l => !string.IsNullOrEmpty(l.Romanization))) rank += 0.02;
                 rank += GetPriorityBonus(c.Source);
                 return rank;
             })

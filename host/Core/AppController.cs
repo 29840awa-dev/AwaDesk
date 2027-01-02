@@ -24,6 +24,7 @@ public sealed class AppController : IDisposable
     private readonly ConfigStore _configStore;
     private readonly IpcBridge _ipc;
     private readonly CoverCacheService _coverCache;
+    private readonly CustomFontManager _customFontManager;
     private readonly WindowManager _windowManager;
     private readonly SensorBus _sensorBus;
     private readonly ScreenLuminanceSensor _luminanceSensor;
@@ -43,6 +44,7 @@ public sealed class AppController : IDisposable
         _configStore = new ConfigStore();
         _ipc = new IpcBridge();
         _coverCache = new CoverCacheService(_configStore);
+        _customFontManager = new CustomFontManager(_configStore);
 
         string wwwrootPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wwwroot");
         _windowManager = new WindowManager(_configStore, _ipc, wwwrootPath, _coverCache.CacheRootDirectory);
@@ -52,7 +54,7 @@ public sealed class AppController : IDisposable
             Id: "lyric",
             Title: "桌面歌词",
             Route: "lyric",
-            SubscribedTopics: new[] { "config:full", "music:*", "sensor:luminance" },
+            SubscribedTopics: new[] { "config:full", "music:*", "sensor:luminance", "fonts:custom" },
             AllowAltDrag: false));
 
         _windowManager.RegisterWidget(new HostWidgetDescriptor(
@@ -95,7 +97,8 @@ public sealed class AppController : IDisposable
             _coverCache,
             () => new CompositeMusicProvider(
                 _coverCache.CoversDirectory,
-                () => _configStore.Current.Music.Provider));
+                () => _configStore.Current.Music.Provider,
+                () => _configStore.Current.Music.AllowBrowserSmtc));
 
         _lastAutoStart = _configStore.Current.General.AutoStart;
         _hotkeyManager = new HotkeyManager();
@@ -106,9 +109,10 @@ public sealed class AppController : IDisposable
 
     public async Task StartAsync()
     {
-        // Publish initial config sticky snapshot and start background sensors & music polling
+        // Publish initial config & custom fonts sticky snapshots and start background sensors & music polling
         // concurrently with WebView2 initialization so lyrics & card data are ready on first paint.
         _ipc.Publish("config:full", _configStore.CloneCurrent(), sticky: true);
+        _ipc.Publish("fonts:custom", _customFontManager.BuildIpcPayload(), sticky: true);
         _sensorBus.Start();
         _musicCoordinator.Start();
         RegisterDefaultHotkeys();
@@ -120,16 +124,14 @@ public sealed class AppController : IDisposable
             await _windowManager.OpenSettingsWindowAsync(_trayIcon.Icon);
         }
 
-        // Delayed Kuwo Music auto-launch (1.5s after startup so UI initializes with zero I/O contention)
-        if (_configStore.Current.Music.AutoLaunchKuwo)
+        // First-time onboarding: auto-open Settings Center once windows & IPC are ready
+        if (!_openSettingsOnStart && !_configStore.Current.General.OnboardingCompleted)
         {
-            string kuwoPath = _configStore.Current.Music.KuwoExePath;
-            _ = Task.Run(async () =>
+            _ = _dispatcher.BeginInvoke(async () =>
             {
-                await Task.Delay(1500);
                 if (!_disposed)
                 {
-                    KuwoMusicProvider.TryAutoLaunchKuwo(kuwoPath);
+                    await _windowManager.OpenSettingsWindowAsync(_trayIcon.Icon);
                 }
             });
         }
@@ -290,18 +292,20 @@ public sealed class AppController : IDisposable
             {
                 if (target is "all" or "song")
                 {
-                    c.Widgets["song"].X = 1975;
-                    c.Widgets["song"].Y = 35;
-                    c.Widgets["song"].Width = 565;
-                    c.Widgets["song"].Height = 140;
+                    var (sx, sy, sw, sh) = AppConfig.GetDefaultWidgetBounds("song");
+                    c.Widgets["song"].X = sx;
+                    c.Widgets["song"].Y = sy;
+                    c.Widgets["song"].Width = sw;
+                    c.Widgets["song"].Height = sh;
                     c.Widgets["song"].Locked = true;
                 }
                 if (target is "all" or "lyric")
                 {
-                    c.Widgets["lyric"].X = 1975;
-                    c.Widgets["lyric"].Y = 205;
-                    c.Widgets["lyric"].Width = 565;
-                    c.Widgets["lyric"].Height = 920;
+                    var (lx, ly, lw, lh) = AppConfig.GetDefaultWidgetBounds("lyric");
+                    c.Widgets["lyric"].X = lx;
+                    c.Widgets["lyric"].Y = ly;
+                    c.Widgets["lyric"].Width = lw;
+                    c.Widgets["lyric"].Height = lh;
                     c.Widgets["lyric"].Locked = true;
                 }
             });
@@ -317,59 +321,6 @@ public sealed class AppController : IDisposable
         _ipc.RegisterCommand("app:openSettings", (_, _) =>
         {
             _dispatcher.BeginInvoke(async () => await _windowManager.OpenSettingsWindowAsync(_trayIcon.Icon));
-        });
-
-        _ipc.RegisterCommand("app:launchKuwo", (widgetId, _) =>
-        {
-            string path = _configStore.Current.Music.KuwoExePath;
-            Task.Run(() =>
-            {
-                bool launched = KuwoMusicProvider.TryAutoLaunchKuwo(path);
-                _ipc.SendTo(widgetId, "settings:actionResult", new
-                {
-                    action = "app:launchKuwo",
-                    ok = launched,
-                    message = launched ? "已启动酷我音乐" : "未找到酷我可执行文件，请检查路径"
-                });
-            });
-        });
-
-        _ipc.RegisterCommand("app:pickKuwoExe", (widgetId, _) =>
-        {
-            _dispatcher.BeginInvoke(() =>
-            {
-                try
-                {
-                    using var dlg = new Wf.OpenFileDialog
-                    {
-                        Title = "选择酷我音乐主程序 (kwmusic.exe)",
-                        Filter = "可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*",
-                        CheckFileExists = true
-                    };
-                    string curPath = _configStore.Current.Music.KuwoExePath;
-                    if (!string.IsNullOrWhiteSpace(curPath))
-                    {
-                        string? dir = Path.GetDirectoryName(curPath);
-                        if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
-                        {
-                            dlg.InitialDirectory = dir;
-                        }
-                    }
-
-                    if (dlg.ShowDialog() == Wf.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
-                    {
-                        string selected = dlg.FileName;
-                        _configStore.Update(c => c.Music.KuwoExePath = selected);
-                        _ipc.SendTo(widgetId, "settings:actionResult", new
-                        {
-                            action = "app:pickKuwoExe",
-                            ok = true,
-                            message = "已更新酷我音乐路径"
-                        });
-                    }
-                }
-                catch { }
-            });
         });
 
         _ipc.RegisterCommand("app:openDataDir", (_, _) =>
@@ -398,12 +349,14 @@ public sealed class AppController : IDisposable
         {
             _configStore.Update(c =>
             {
+                bool wasOnboardingCompleted = c.General.OnboardingCompleted;
                 var def = AppConfig.CreateDefault();
                 c.SchemaVersion = def.SchemaVersion;
                 c.Widgets = def.Widgets;
                 c.Lyric = def.Lyric;
                 c.Music = def.Music;
                 c.General = def.General;
+                c.General.OnboardingCompleted = wasOnboardingCompleted;
                 c.Island = def.Island;
             });
             SendSettingsSystemInfo(widgetId);
@@ -418,6 +371,137 @@ public sealed class AppController : IDisposable
         _ipc.RegisterCommand("settings:getSystemInfo", (widgetId, _) =>
         {
             SendSettingsSystemInfo(widgetId);
+        });
+
+        _ipc.RegisterCommand("fonts:import", (widgetId, _payload) =>
+        {
+            _dispatcher.BeginInvoke(() =>
+            {
+                try
+                {
+                    using var dlg = new Wf.OpenFileDialog
+                    {
+                        Title = "选择要导入的本地字体文件",
+                        Filter = "字体文件 (*.ttf;*.otf;*.woff2;*.woff)|*.ttf;*.otf;*.woff2;*.woff",
+                        Multiselect = true,
+                        CheckFileExists = true
+                    };
+
+                    if (dlg.ShowDialog() != Wf.DialogResult.OK || dlg.FileNames.Length == 0)
+                    {
+                        return;
+                    }
+
+                    string[] selectedFiles = (string[])dlg.FileNames.Clone();
+                    _ = Task.Run(() =>
+                    {
+                        var result = _customFontManager.ImportFiles(selectedFiles);
+                        _ipc.Publish("fonts:custom", _customFontManager.BuildIpcPayload(), sticky: true);
+
+                        if (result.Imported.Count > 0)
+                        {
+                            var primary = result.Imported[0];
+                            _configStore.Update(c => c.Lyric.PrimaryFont = primary.Family);
+
+                            string msg = result.Imported.Count == 1
+                                ? $"已导入并应用字体「{primary.Family}」"
+                                : $"已导入 {result.Imported.Count} 个字体，当前已应用「{primary.Family}」";
+                            if (result.Duplicates.Count > 0)
+                            {
+                                msg += $"（跳过 {result.Duplicates.Count} 个重复）";
+                            }
+                            if (result.Errors.Count > 0)
+                            {
+                                msg += $"，{result.Errors.Count} 个失败";
+                            }
+
+                            _ipc.SendTo(widgetId, "settings:actionResult", new
+                            {
+                                action = "fonts:import",
+                                ok = true,
+                                message = msg
+                            });
+                        }
+                        else if (result.Duplicates.Count > 0)
+                        {
+                            var dup = result.Duplicates[0];
+                            _configStore.Update(c => c.Lyric.PrimaryFont = dup.Family);
+                            string msg = result.Duplicates.Count == 1
+                                ? $"字体「{dup.Family}」已存在，已为你切换应用"
+                                : $"选中的 {result.Duplicates.Count} 个字体均已导入，已切换至「{dup.Family}」";
+                            _ipc.SendTo(widgetId, "settings:actionResult", new
+                            {
+                                action = "fonts:import",
+                                ok = true,
+                                message = msg
+                            });
+                        }
+                        else if (result.Errors.Count > 0)
+                        {
+                            _ipc.SendTo(widgetId, "settings:actionResult", new
+                            {
+                                action = "fonts:import",
+                                ok = false,
+                                message = result.Errors[0]
+                            });
+                        }
+                    });
+                }
+                catch (Exception ex)
+                {
+                    _ipc.SendTo(widgetId, "settings:actionResult", new
+                    {
+                        action = "fonts:import",
+                        ok = false,
+                        message = $"打开字体选择器失败：{ex.Message}"
+                    });
+                }
+            });
+        });
+
+        _ipc.RegisterCommand("fonts:delete", (widgetId, payload) =>
+        {
+            string fontId = "";
+            if (payload.ValueKind == JsonValueKind.Object &&
+                payload.TryGetProperty("id", out var idEl) &&
+                idEl.ValueKind == JsonValueKind.String)
+            {
+                fontId = idEl.GetString() ?? "";
+            }
+
+            var result = _customFontManager.DeleteFont(fontId);
+            if (!result.Deleted || result.RemovedEntry is null)
+            {
+                _ipc.SendTo(widgetId, "settings:actionResult", new
+                {
+                    action = "fonts:delete",
+                    ok = false,
+                    message = result.Error ?? "删除字体失败"
+                });
+                return;
+            }
+
+            _ipc.Publish("fonts:custom", _customFontManager.BuildIpcPayload(), sticky: true);
+
+            string deletedFamily = result.RemovedEntry.Family;
+            bool fellBack = false;
+            if (string.Equals(
+                    _configStore.Current.Lyric.PrimaryFont?.Trim(),
+                    deletedFamily.Trim(),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                _configStore.Update(c => c.Lyric.PrimaryFont = "Microsoft YaHei UI");
+                fellBack = true;
+            }
+
+            _ipc.SendTo(widgetId, "settings:actionResult", new
+            {
+                action = "fonts:delete",
+                ok = true,
+                message = fellBack
+                    ? $"已删除字体「{deletedFamily}」，主字体已回落至微软雅黑"
+                    : $"已删除字体「{deletedFamily}」"
+            });
         });
 
         _ipc.RegisterCommand("window:setLocked", (widgetId, payload) =>
@@ -508,6 +592,24 @@ public sealed class AppController : IDisposable
             _configStore.Update(c => c.Island.HorizontalOffsetPx = 0);
         });
 
+        _ipc.RegisterCommand("island:startPickPosition", (_, _) =>
+        {
+            _windowManager.StartIslandPositionPick();
+        });
+
+        _ipc.RegisterCommand("island:setHorizontalPreset", (_, payload) =>
+        {
+            string preset = "center";
+            if (payload.ValueKind == JsonValueKind.Object &&
+                payload.TryGetProperty("preset", out var pEl) &&
+                pEl.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrWhiteSpace(pEl.GetString()))
+            {
+                preset = pEl.GetString()!;
+            }
+            _windowManager.SetIslandHorizontalPreset(preset);
+        });
+
         _ipc.RegisterCommand("media:control", (_widgetId, payload) =>
         {
             if (payload.ValueKind != JsonValueKind.Object ||
@@ -539,6 +641,19 @@ public sealed class AppController : IDisposable
         _ipc.RegisterCommand("media:focusPlayer", (_, _) =>
         {
             _dispatcher.BeginInvoke(() => _musicCoordinator.TryFocusPlayerWindow());
+        });
+
+        _ipc.RegisterCommand("music:getSmtcSessions", (widgetId, _payload) =>
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var sessions = await _musicCoordinator.GetDetectedSmtcSessionsAsync().ConfigureAwait(false);
+                    _ipc.SendTo(widgetId, "music:smtcSessions", new { sessions });
+                }
+                catch { }
+            });
         });
 
         _ipc.RegisterCommand("media:seek", (_widgetId, payload) =>
@@ -621,19 +736,28 @@ public sealed class AppController : IDisposable
     {
         var (fileCount, totalBytes) = _lyricService.GetCacheStats();
         bool autoStartReg = AutoStartManager.IsEnabled();
-        string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.3.0";
+        string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.0";
 
         var curated = new[]
         {
+            "MiSans",
             "Microsoft YaHei UI",
             "Microsoft YaHei",
             "PingFang SC",
             "HarmonyOS Sans SC",
-            "MiSans",
             "Source Han Sans SC",
             "Noto Sans SC",
-            "Segoe UI",
+            "Noto Sans SC Light",
+            "Noto Serif SC",
+            "STKaiti",
+            "KaiTi",
+            "STFangsong",
+            "FangSong",
+            "STZhongsong",
+            "Yu Gothic UI",
+            "DengXian Light",
             "DengXian",
+            "Segoe UI",
             "SimHei"
         };
 
@@ -717,8 +841,8 @@ public sealed class AppController : IDisposable
             Text = "AwaDesk 桌面歌词与悬浮组件平台"
         };
 
-        // Double-click tray icon to quickly toggle top integrated card visibility (keep lyrics)
-        icon.DoubleClick += (_, _) => ToggleTopCardsHidden();
+        // Left double-click tray icon to open the Settings Center
+        icon.MouseDoubleClick += (_, e) => { if (e.Button == Wf.MouseButtons.Left) _dispatcher.BeginInvoke(async () => await _windowManager.OpenSettingsWindowAsync(_trayIcon.Icon)); };
 
         var menu = new Wf.ContextMenuStrip();
         menu.Opening += (_, _) => PopulateTrayMenu(menu);
@@ -736,7 +860,7 @@ public sealed class AppController : IDisposable
 
         string headerText = summary.HasSong
             ? $"{(summary.IsPaused ? "⏸" : "▶")} {summary.Title}{(string.IsNullOrEmpty(summary.Author) ? "" : " - " + summary.Author)}"
-            : "♪ AwaDesk · 等待酷我音乐播放";
+            : "♪ AwaDesk · 等待音乐播放";
         menu.Items.Add(new Wf.ToolStripMenuItem(headerText) { Enabled = false });
 
         string audioLine = $"🎧 {audio.ShortName} · 音量 {(audio.IsMuted ? "静音" : $"{(int)Math.Round(audio.Volume * 100)}%")}";
@@ -768,7 +892,7 @@ public sealed class AppController : IDisposable
 
         // Individual card toggles
         var songCfg = cfg.Widgets["song"];
-        var showSongItem = new Wf.ToolStripMenuItem("显示顶部音乐耳机卡片") { Checked = songCfg.Visible };
+        var showSongItem = new Wf.ToolStripMenuItem(isIslandMode ? "显示顶部灵动岛" : "显示顶部音乐耳机卡片") { Checked = songCfg.Visible };
         showSongItem.Click += (_, _) => _configStore.Update(c => c.Widgets["song"].Visible = !c.Widgets["song"].Visible);
         menu.Items.Add(showSongItem);
 
@@ -777,7 +901,7 @@ public sealed class AppController : IDisposable
         showLyricItem.Click += (_, _) => _configStore.Update(c => c.Widgets["lyric"].Visible = !c.Widgets["lyric"].Visible);
         menu.Items.Add(showLyricItem);
 
-        var hideTopItem = new Wf.ToolStripMenuItem("隐藏顶部卡片（只保留歌词）  Ctrl+Alt+H")
+        var hideTopItem = new Wf.ToolStripMenuItem(isIslandMode ? "隐藏顶部灵动岛（只保留歌词）  Ctrl+Alt+H" : "隐藏顶部卡片（只保留歌词）  Ctrl+Alt+H")
         {
             Checked = cfg.General.TopCardsHidden
         };
@@ -870,16 +994,18 @@ public sealed class AppController : IDisposable
         var resetAllPosItem = new Wf.ToolStripMenuItem("一键重置全部卡片默认坐标");
         resetAllPosItem.Click += (_, _) => _configStore.Update(c =>
         {
-            c.Widgets["song"].X = 1975;
-            c.Widgets["song"].Y = 35;
-            c.Widgets["song"].Width = 565;
-            c.Widgets["song"].Height = 140;
+            var (sx, sy, sw, sh) = AppConfig.GetDefaultWidgetBounds("song");
+            c.Widgets["song"].X = sx;
+            c.Widgets["song"].Y = sy;
+            c.Widgets["song"].Width = sw;
+            c.Widgets["song"].Height = sh;
             c.Widgets["song"].Locked = true;
 
-            c.Widgets["lyric"].X = 1975;
-            c.Widgets["lyric"].Y = 205;
-            c.Widgets["lyric"].Width = 565;
-            c.Widgets["lyric"].Height = 920;
+            var (lx, ly, lw, lh) = AppConfig.GetDefaultWidgetBounds("lyric");
+            c.Widgets["lyric"].X = lx;
+            c.Widgets["lyric"].Y = ly;
+            c.Widgets["lyric"].Width = lw;
+            c.Widgets["lyric"].Height = lh;
             c.Widgets["lyric"].Locked = true;
         });
         menu.Items.Add(resetAllPosItem);
@@ -893,14 +1019,6 @@ public sealed class AppController : IDisposable
         menu.Items.Add(clearCacheItem);
 
         menu.Items.Add(new Wf.ToolStripSeparator());
-
-        var autoLaunchKuwoItem = new Wf.ToolStripMenuItem("启动时自动打开酷我音乐") { Checked = cfg.Music.AutoLaunchKuwo };
-        autoLaunchKuwoItem.Click += (_, _) => _configStore.Update(c => c.Music.AutoLaunchKuwo = !c.Music.AutoLaunchKuwo);
-        menu.Items.Add(autoLaunchKuwoItem);
-
-        var launchKuwoItem = new Wf.ToolStripMenuItem("启动酷我音乐");
-        launchKuwoItem.Click += (_, _) => Task.Run(() => KuwoMusicProvider.TryAutoLaunchKuwo(cfg.Music.KuwoExePath));
-        menu.Items.Add(launchKuwoItem);
 
         var exitItem = new Wf.ToolStripMenuItem("退出 AwaDesk");
         exitItem.Click += (_, _) => _dispatcher.BeginInvoke(() => System.Windows.Application.Current?.Shutdown());

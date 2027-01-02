@@ -29,7 +29,8 @@ public sealed class SettingsWindow : Form, IIpcTarget
         "sensor:battery",
         "audio:devices",
         "display:*",
-        "settings:*"
+        "settings:*",
+        "fonts:custom"
     };
 
     private readonly IpcBridge _ipc;

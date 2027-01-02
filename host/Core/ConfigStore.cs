@@ -20,8 +20,31 @@ public sealed class WidgetInstanceConfig
     public bool HideWithTopCards { get; set; } = false;
 }
 
+public sealed class CustomLyricPreset
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string LayoutMode { get; set; } = "horizontal";
+    public string PrimaryFont { get; set; } = "Microsoft YaHei UI";
+    public string FallbackFont { get; set; } = "Segoe UI";
+    public string FontSize { get; set; } = "medium";
+    public string TextAlign { get; set; } = "center";
+    public bool BoldEnabled { get; set; } = false;
+    public bool BlurEffectEnabled { get; set; } = true;
+    public bool SpringAnimationEnabled { get; set; } = true;
+    public bool KaraokeLyricEnabled { get; set; } = true;
+    public bool ScaleEffectEnabled { get; set; } = true;
+    public bool CurrentLyricEnhanced { get; set; } = true;
+    public double LyricBaseOpacity { get; set; } = 0.5;
+    public double SubLineFontSize { get; set; } = 0.72;
+    public double SubLineOpacity { get; set; } = 0.86;
+    public double TopFadeRange { get; set; } = 16;
+    public double BottomFadeRange { get; set; } = 16;
+}
+
 public sealed class LyricStyleConfig
 {
+    public string LayoutMode { get; set; } = "horizontal"; // horizontal, vertical
     public string PrimaryFont { get; set; } = "Microsoft YaHei UI";
     public string FallbackFont { get; set; } = "Segoe UI";
     public string FontSize { get; set; } = "extraSmall"; // extraSmall, small, medium, large
@@ -34,25 +57,26 @@ public sealed class LyricStyleConfig
     public bool CurrentLyricEnhanced { get; set; } = true;
     public bool ShowTranslation { get; set; } = true;
     public string SubLineMode { get; set; } = "translation"; // off, translation, romanization, both
+    public bool RomaOnlyActiveLine { get; set; } = false;
     public bool ShowTitleWhenNoLyric { get; set; } = true;
     public bool HideOnPause { get; set; } = false;
     public double TopFadeRange { get; set; } = 16;
     public double BottomFadeRange { get; set; } = 16;
     public double LyricBaseOpacity { get; set; } = 0.5;
-    public double SubLineFontSize { get; set; } = 0.62;
-    public double SubLineOpacity { get; set; } = 0.78;
+    public double SubLineFontSize { get; set; } = 0.72;
+    public double SubLineOpacity { get; set; } = 0.86;
     public string ColorMode { get; set; } = "auto";      // auto, white, dark, custom
     public string CustomColor { get; set; } = "rgba(255, 255, 255, 1)";
     public string CustomShadowColor { get; set; } = "rgba(0, 0, 0, 0.78)";
     public string NoLyricText { get; set; } = "纯音乐，请欣赏";
     public int GlobalOffsetMs { get; set; } = 0;
+    public List<CustomLyricPreset> CustomPresets { get; set; } = new();
 }
 
 public sealed class MusicConfig
 {
     public string Provider { get; set; } = "auto";
-    public string KuwoExePath { get; set; } = @"D:\酷我音乐\kuwo\kuwomusic\9.3.9.0_BD1\bin\kwmusic.exe";
-    public bool AutoLaunchKuwo { get; set; } = false;
+    public bool AllowBrowserSmtc { get; set; } = false;
     public List<string> LyricSourcePriority { get; set; } = new() { "netease", "kugou", "qq", "lrclib" };
 }
 
@@ -65,6 +89,7 @@ public sealed class GeneralConfig
     public string PinnedAudioDeviceId { get; set; } = "";
     public string CardStyle { get; set; } = "obsidian"; // matte, obsidian, apple
     public string TopCardMode { get; set; } = "bento";  // bento, island
+    public bool OnboardingCompleted { get; set; } = false;
 }
 
 public sealed class IslandConfig
@@ -78,6 +103,11 @@ public sealed class IslandConfig
     public bool NotifyOnVolumeChange { get; set; } = true;
     public bool NotifyOnBluetooth { get; set; } = true;
     public bool ShowMediaControls { get; set; } = true;
+    public string LayoutDensity { get; set; } = "spacious"; // spacious, compact
+    public string PositionMode { get; set; } = "top"; // top, free
+    public double? FreeAnchorX { get; set; } = null;
+    public double? FreeAnchorY { get; set; } = null;
+    public bool TopEdgeTriggerOnly { get; set; } = false;
 }
 
 public sealed class AppConfig
@@ -98,6 +128,33 @@ public sealed class AppConfig
         return cfg;
     }
 
+    public static (double X, double Y, double Width, double Height) GetDefaultWidgetBounds(string widgetId)
+    {
+        System.Drawing.Rectangle wa;
+        try
+        {
+            wa = System.Windows.Forms.Screen.PrimaryScreen?.WorkingArea
+                 ?? new System.Drawing.Rectangle(0, 0, 1920, 1080);
+            if (wa.Width <= 0 || wa.Height <= 0)
+            {
+                wa = new System.Drawing.Rectangle(0, 0, 1920, 1080);
+            }
+        }
+        catch
+        {
+            wa = new System.Drawing.Rectangle(0, 0, 1920, 1080);
+        }
+
+        double songX = Math.Max(wa.Left + 20, wa.Right - 565 - 20);
+        if (string.Equals(widgetId, "song", StringComparison.OrdinalIgnoreCase))
+        {
+            return (songX, wa.Top + 35, 565, 140);
+        }
+
+        double lyricHeight = Math.Clamp(wa.Height - 240, 360, 920);
+        return (songX, wa.Top + 205, 565, lyricHeight);
+    }
+
     public void EnsureDefaults()
     {
         Widgets ??= new Dictionary<string, WidgetInstanceConfig>(StringComparer.OrdinalIgnoreCase);
@@ -106,6 +163,10 @@ public sealed class AppConfig
         General ??= new GeneralConfig();
         Island ??= new IslandConfig();
 
+        Lyric.LayoutMode = string.Equals(Lyric.LayoutMode?.Trim(), "vertical", StringComparison.OrdinalIgnoreCase)
+            ? "vertical"
+            : "horizontal";
+
         string normSubMode = Lyric.SubLineMode?.Trim().ToLowerInvariant() ?? "";
         Lyric.SubLineMode = normSubMode switch
         {
@@ -113,6 +174,82 @@ public sealed class AppConfig
             _ => Lyric.ShowTranslation ? "translation" : "off"
         };
         Lyric.ShowTranslation = !string.Equals(Lyric.SubLineMode, "off", StringComparison.OrdinalIgnoreCase);
+
+        Lyric.CustomPresets ??= new List<CustomLyricPreset>();
+        if (Lyric.CustomPresets.Count > 0)
+        {
+            const int maxCustomPresets = 8;
+            const int maxPresetNameLength = 24;
+            var cleanedPresets = new List<CustomLyricPreset>();
+            var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenNames = new HashSet<string>(
+                new[] { "Apple Music 沉浸", "右侧极简画报", "温润楷书通透", "电影感人文宋体", "墨韵古风竖排", "日系动漫竖排" },
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (var item in Lyric.CustomPresets)
+            {
+                if (item is null) continue;
+                string id = item.Id?.Trim() ?? "";
+                string name = item.Name?.Trim() ?? "";
+                if (name.Length > maxPresetNameLength)
+                {
+                    name = name[..maxPresetNameLength].Trim();
+                }
+                if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(name)) continue;
+                if (!seenIds.Add(id)) continue;
+                if (!seenNames.Add(name)) continue;
+
+                string fontSize = (item.FontSize?.Trim().ToLowerInvariant()) switch
+                {
+                    "extrasmall" => "extraSmall",
+                    "small" => "small",
+                    "medium" => "medium",
+                    "large" => "large",
+                    _ => "medium"
+                };
+
+                string textAlign = (item.TextAlign?.Trim().ToLowerInvariant()) switch
+                {
+                    "left" => "left",
+                    "center" => "center",
+                    "right" => "right",
+                    _ => "center"
+                };
+
+                cleanedPresets.Add(new CustomLyricPreset
+                {
+                    Id = id,
+                    Name = name,
+                    LayoutMode = string.Equals(item.LayoutMode?.Trim(), "vertical", StringComparison.OrdinalIgnoreCase)
+                        ? "vertical"
+                        : "horizontal",
+                    PrimaryFont = string.IsNullOrWhiteSpace(item.PrimaryFont) ? "Microsoft YaHei UI" : item.PrimaryFont.Trim(),
+                    FallbackFont = string.IsNullOrWhiteSpace(item.FallbackFont) ? "Segoe UI" : item.FallbackFont.Trim(),
+                    FontSize = fontSize,
+                    TextAlign = textAlign,
+                    BoldEnabled = item.BoldEnabled,
+                    BlurEffectEnabled = item.BlurEffectEnabled,
+                    SpringAnimationEnabled = item.SpringAnimationEnabled,
+                    KaraokeLyricEnabled = item.KaraokeLyricEnabled,
+                    ScaleEffectEnabled = item.ScaleEffectEnabled,
+                    CurrentLyricEnhanced = item.CurrentLyricEnhanced,
+                    LyricBaseOpacity = double.IsFinite(item.LyricBaseOpacity) ? Math.Clamp(item.LyricBaseOpacity, 0.15, 0.85) : 0.5,
+                    SubLineFontSize = double.IsFinite(item.SubLineFontSize) ? Math.Clamp(item.SubLineFontSize, 0.45, 0.9) : 0.72,
+                    SubLineOpacity = (double.IsFinite(item.SubLineOpacity) && item.SubLineOpacity > 0)
+                        ? Math.Clamp(item.SubLineOpacity, 0.2, 1.0)
+                        : 0.86,
+                    TopFadeRange = double.IsFinite(item.TopFadeRange) ? Math.Clamp(item.TopFadeRange, 6, 34) : 16,
+                    BottomFadeRange = double.IsFinite(item.BottomFadeRange) ? Math.Clamp(item.BottomFadeRange, 4, 34) : 16
+                });
+
+                if (cleanedPresets.Count >= maxCustomPresets)
+                {
+                    break;
+                }
+            }
+
+            Lyric.CustomPresets = cleanedPresets;
+        }
 
         string? normalizedCardStyle = General.CardStyle?.Trim();
         General.CardStyle = normalizedCardStyle?.ToLowerInvariant() switch
@@ -130,6 +267,20 @@ public sealed class AppConfig
         Island.DockStyle = string.Equals(Island.DockStyle?.Trim(), "notch", StringComparison.OrdinalIgnoreCase)
             ? "notch"
             : "floating";
+        Island.LayoutDensity = string.Equals(Island.LayoutDensity?.Trim(), "compact", StringComparison.OrdinalIgnoreCase)
+            ? "compact"
+            : "spacious";
+        Island.PositionMode = string.Equals(Island.PositionMode?.Trim(), "free", StringComparison.OrdinalIgnoreCase)
+            ? "free"
+            : "top";
+        if (Island.FreeAnchorX.HasValue && !double.IsFinite(Island.FreeAnchorX.Value))
+        {
+            Island.FreeAnchorX = null;
+        }
+        if (Island.FreeAnchorY.HasValue && !double.IsFinite(Island.FreeAnchorY.Value))
+        {
+            Island.FreeAnchorY = null;
+        }
         Island.MonitorDeviceName = Island.MonitorDeviceName?.Trim() ?? "";
         if (!double.IsFinite(Island.HorizontalOffsetPx))
         {
@@ -140,13 +291,14 @@ public sealed class AppConfig
 
         if (!Widgets.ContainsKey("lyric"))
         {
+            var (lx, ly, lw, lh) = GetDefaultWidgetBounds("lyric");
             Widgets["lyric"] = new WidgetInstanceConfig
             {
                 Visible = true,
-                X = 1975,
-                Y = 205,
-                Width = 565,
-                Height = 920,
+                X = lx,
+                Y = ly,
+                Width = lw,
+                Height = lh,
                 Locked = true,
                 ClickThrough = true,
                 HoverAutoHide = false,
@@ -157,13 +309,14 @@ public sealed class AppConfig
         // Stage 2: Integrated top music + headphone soundwave card (aligned with 565px lyric column)
         if (!Widgets.ContainsKey("song"))
         {
+            var (sx, sy, sw, sh) = GetDefaultWidgetBounds("song");
             Widgets["song"] = new WidgetInstanceConfig
             {
                 Visible = true,
-                X = 1975,
-                Y = 35,
-                Width = 565,
-                Height = 140,
+                X = sx,
+                Y = sy,
+                Width = sw,
+                Height = sh,
                 Locked = true,
                 ClickThrough = true,
                 HoverAutoHide = true,
@@ -171,31 +324,12 @@ public sealed class AppConfig
             };
         }
 
-        // Legacy standalone headphone card stays disabled (merged into integrated /song card)
-        if (!Widgets.ContainsKey("headphone"))
+        string normProvider = (Music.Provider ?? "").Trim().ToLowerInvariant();
+        Music.Provider = normProvider switch
         {
-            Widgets["headphone"] = new WidgetInstanceConfig
-            {
-                Visible = false,
-                X = 2420,
-                Y = 50,
-                Width = 114,
-                Height = 128,
-                Locked = true,
-                ClickThrough = true,
-                HoverAutoHide = true,
-                HideWithTopCards = true
-            };
-        }
-
-        if (string.IsNullOrWhiteSpace(Music.Provider))
-        {
-            Music.Provider = "auto";
-        }
-        if (string.IsNullOrWhiteSpace(Music.KuwoExePath))
-        {
-            Music.KuwoExePath = @"D:\酷我音乐\kuwo\kuwomusic\9.3.9.0_BD1\bin\kwmusic.exe";
-        }
+            "auto" or "smtc" or "spotify" or "kuwo" => normProvider,
+            _ => "auto"
+        };
         if (Music.LyricSourcePriority is null || Music.LyricSourcePriority.Count == 0)
         {
             Music.LyricSourcePriority = new List<string> { "netease", "kugou", "qq", "lrclib" };
@@ -330,12 +464,24 @@ public sealed class ConfigStore
                 var cfg = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
                 if (cfg is not null)
                 {
+                    bool migrated = false;
                     if (cfg.Lyric is not null &&
                         !json.Contains("\"subLineMode\"", StringComparison.OrdinalIgnoreCase))
                     {
                         cfg.Lyric.SubLineMode = cfg.Lyric.ShowTranslation ? "translation" : "off";
                     }
-                    bool migrated = MigrateIfNeeded(cfg);
+                    // Existing users upgrading from older versions without onboardingCompleted
+                    // silently skip the first-run onboarding wizard.
+                    if (!json.Contains("\"onboardingCompleted\"", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cfg.General ??= new GeneralConfig();
+                        cfg.General.OnboardingCompleted = true;
+                        migrated = true;
+                    }
+                    if (MigrateIfNeeded(cfg))
+                    {
+                        migrated = true;
+                    }
                     cfg.EnsureDefaults();
                     if (migrated)
                     {
@@ -366,13 +512,14 @@ public sealed class ConfigStore
         {
             cfg.Widgets ??= new Dictionary<string, WidgetInstanceConfig>(StringComparer.OrdinalIgnoreCase);
 
+            var (sx, sy, sw, sh) = AppConfig.GetDefaultWidgetBounds("song");
             cfg.Widgets["song"] = new WidgetInstanceConfig
             {
                 Visible = true,
-                X = 1975,
-                Y = 35,
-                Width = 565,
-                Height = 140,
+                X = sx,
+                Y = sy,
+                Width = sw,
+                Height = sh,
                 Locked = true,
                 ClickThrough = true,
                 HoverAutoHide = true,
@@ -382,21 +529,6 @@ public sealed class ConfigStore
             if (cfg.Widgets.TryGetValue("headphone", out var hp))
             {
                 hp.Visible = false;
-            }
-            else
-            {
-                cfg.Widgets["headphone"] = new WidgetInstanceConfig
-                {
-                    Visible = false,
-                    X = 2420,
-                    Y = 50,
-                    Width = 114,
-                    Height = 128,
-                    Locked = true,
-                    ClickThrough = true,
-                    HoverAutoHide = true,
-                    HideWithTopCards = true
-                };
             }
 
             cfg.SchemaVersion = 2;

@@ -335,6 +335,7 @@ internal static class NativeMethods
     public const int VK_LBUTTON = 0x01;
     public const int VK_RBUTTON = 0x02;
     public const int VK_MENU = 0x12; // Alt key
+    public const int VK_ESCAPE = 0x1B;
     public const int SW_RESTORE = 9;
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;

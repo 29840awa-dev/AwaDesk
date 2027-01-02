@@ -1,12 +1,16 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlignCenterHorizontal,
+  AlignHorizontalJustifyEnd,
+  AlignHorizontalJustifyStart,
   Eye,
   EyeOff,
+  GripVertical,
   Headphones,
   LayoutGrid,
   Lock,
   Monitor,
+  Move,
   Music2,
   RefreshCw,
   RotateCcw,
@@ -19,12 +23,16 @@ import type {
   BluetoothBatteryPayload,
   IslandConfig,
   IslandDockStyle,
+  IslandLayoutDensity,
+  IslandPickStatePayload,
+  IslandPositionMode,
   MonitorInfo,
   TopCardMode,
   TrackInfo,
   WidgetInstanceConfig,
 } from '../bridge/types';
 import { ipcClient } from '../bridge/ipc';
+import { getPlayerDisplayName } from '../bridge/playerMeta';
 import { DEFAULT_ISLAND_CONFIG } from '../widgets/island/useIslandStateMachine';
 import { SectionCard, SegmentedControl, SettingRow, SliderRow, ToggleSwitch } from './components';
 
@@ -54,6 +62,23 @@ export const CardsTab: React.FC<CardsTabProps> = ({
     ...DEFAULT_ISLAND_CONFIG,
     ...(config.island ?? {}),
   };
+  const layoutDensity: IslandLayoutDensity =
+    islandCfg.layoutDensity === 'compact' ? 'compact' : 'spacious';
+  const positionMode: IslandPositionMode =
+    islandCfg.positionMode === 'free' ? 'free' : 'top';
+  const isFreePosition = positionMode === 'free';
+  const topEdgeTriggerOnly = Boolean(islandCfg.topEdgeTriggerOnly);
+
+  const [pickState, setPickState] = useState<IslandPickStatePayload>({
+    active: false,
+    outside: false,
+  });
+
+  useEffect(() => {
+    return ipcClient.subscribe('settings:islandPickState', (payload) => {
+      setPickState(payload);
+    });
+  }, []);
 
   const patchWidget = (
     id: 'song' | 'lyric',
@@ -98,10 +123,21 @@ export const CardsTab: React.FC<CardsTabProps> = ({
     if (!w) return null;
 
     const offsetRounded = Math.round(islandCfg.horizontalOffsetPx || 0);
-    const offsetHint =
+    const offsetStatusText =
       offsetRounded === 0
-        ? '当前已顶部居中 · 按住 Alt 键可直接水平拖动（近中点自动吸附）'
-        : `当前水平偏移 ${offsetRounded > 0 ? `+${offsetRounded}` : offsetRounded} px · 按住 Alt 键可直接水平拖动`;
+        ? '当前顶部居中'
+        : `当前水平偏移 ${offsetRounded > 0 ? `+${offsetRounded}` : offsetRounded} px`;
+    const hasFreeAnchor =
+      typeof islandCfg.freeAnchorX === 'number' &&
+      Number.isFinite(islandCfg.freeAnchorX) &&
+      typeof islandCfg.freeAnchorY === 'number' &&
+      Number.isFinite(islandCfg.freeAnchorY);
+
+    const handleStartPickPosition = (e: React.MouseEvent) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      ipcClient.send('island:startPickPosition');
+    };
 
     return (
       <SectionCard
@@ -188,53 +224,211 @@ export const CardsTab: React.FC<CardsTabProps> = ({
             <div className="st-divider" />
 
             <SettingRow
-              title="贴边风格"
-              description="悬浮胶囊顶部保留 8px 呼吸间隙；贴顶刘海紧贴屏幕顶边并附内凹圆角耳翼"
+              title="灵动岛版型尺寸"
+              description="舒展（默认）：展开面板更大更透气，大幅减少长歌名与蓝牙耳机名称截断；紧凑：保留原版小巧紧凑比例"
             >
-              <SegmentedControl<IslandDockStyle>
-                value={islandCfg.dockStyle === 'notch' ? 'notch' : 'floating'}
+              <SegmentedControl<IslandLayoutDensity>
+                value={layoutDensity}
                 options={[
-                  { value: 'floating', label: '顶部悬浮胶囊' },
-                  { value: 'notch', label: '贴顶刘海' },
+                  { value: 'spacious', label: '舒展（默认）' },
+                  { value: 'compact', label: '紧凑' },
                 ]}
-                onChange={(v) => patchIsland({ dockStyle: v })}
+                onChange={(v) => patchIsland({ layoutDensity: v })}
               />
             </SettingRow>
 
-            <SettingRow title="所在显示器与水平位置" description={offsetHint}>
-              <select
-                className="st-select"
-                style={{ maxWidth: 230 }}
-                value={islandCfg.monitorDeviceName || ''}
-                onChange={(e) => patchIsland({ monitorDeviceName: e.target.value })}
-                aria-label="选择灵动岛所在显示器"
-              >
-                <option value="">自动跟随主显示器</option>
-                {monitors.map((m) => (
-                  <option key={m.deviceName} value={m.deviceName}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
+            <SettingRow
+              title="定位模式"
+              description="顶部停靠紧贴屏幕上沿；或直接按住右侧灵动岛图标拖出窗口外，松手即可自由放置"
+            >
+              <SegmentedControl<IslandPositionMode>
+                value={positionMode}
+                options={[
+                  { value: 'top', label: '顶部停靠（默认居上）' },
+                  { value: 'free', label: '自由模式' },
+                ]}
+                onChange={(v) => patchIsland({ positionMode: v })}
+              />
               <button
                 type="button"
-                className="st-btn st-btn-sm"
-                onClick={onRefreshMonitors}
-                title="刷新显示器列表"
-                aria-label="刷新显示器列表"
+                className={`st-island-pick-handle ${pickState.active ? 'is-picking' : ''} ${
+                  pickState.active && pickState.outside ? 'is-outside' : ''
+                }`}
+                draggable={false}
+                onMouseDown={handleStartPickPosition}
+                title="按住拖出设置窗口外，松手即放置灵动岛"
+                aria-label="按住拖出设置窗口外，松手即放置灵动岛"
               >
-                <RefreshCw size={12} />
-              </button>
-              <button
-                type="button"
-                className="st-btn st-btn-sm"
-                disabled={offsetRounded === 0}
-                onClick={() => ipcClient.send('island:resetOffset')}
-              >
-                <AlignCenterHorizontal size={13} />
-                恢复顶部居中
+                <GripVertical size={12} className="st-island-pick-grip" />
+                <span className="st-island-pick-pill" aria-hidden="true">
+                  <span className="st-island-pick-dot" />
+                  <span className="st-island-pick-bars">
+                    <span style={{ height: 4 }} />
+                    <span style={{ height: 7 }} />
+                    <span style={{ height: 5 }} />
+                  </span>
+                </span>
+                <span className="st-island-pick-label">
+                  {pickState.active ? (pickState.outside ? '松手放置' : '拖出窗外') : '拖出放置'}
+                </span>
               </button>
             </SettingRow>
+
+            {pickState.active && (
+              <div
+                className={`st-island-pick-banner ${pickState.outside ? 'is-outside' : ''}`}
+              >
+                <Move size={13} />
+                <span>
+                  {pickState.outside
+                    ? '松开鼠标即可放置到当前位置 · 拖回设置窗内或按 Esc 取消'
+                    : '保持按住并拖出设置窗口外，松手即可将灵动岛放置到光标处 · Esc 取消'}
+                </span>
+              </div>
+            )}
+
+            {isFreePosition ? (
+              <>
+                <div className="st-island-free-card">
+                  <div className="st-island-free-card-head">
+                    <span className="st-badge st-badge-gold">
+                      {hasFreeAnchor
+                        ? `自由锚点：X ${Math.round(islandCfg.freeAnchorX!)} px · Y ${Math.round(
+                            islandCfg.freeAnchorY!
+                          )} px`
+                        : '尚未设定自由坐标（当前临时顶部居中）'}
+                    </span>
+                    <button
+                      type="button"
+                      className="st-btn st-btn-sm"
+                      onClick={() => patchIsland({ positionMode: 'top' })}
+                    >
+                      <AlignCenterHorizontal size={12} />
+                      切回顶部停靠
+                    </button>
+                  </div>
+                  <div className="st-island-free-card-desc">
+                    可随时按住上方灵动岛图标拖出窗口重新定位，或按住 Alt 键直接自由拖移；切回「顶部停靠」即恢复居上。自由模式下自动以悬浮胶囊渲染，不显示贴顶刘海耳翼。
+                  </div>
+                </div>
+
+                <div className="st-row-disabled" aria-disabled="true">
+                  <SettingRow
+                    title="贴边风格"
+                    description="仅顶部停靠模式生效 · 自由模式自动使用悬浮胶囊形态"
+                  >
+                    <SegmentedControl<IslandDockStyle>
+                      value="floating"
+                      options={[
+                        { value: 'floating', label: '顶部悬浮胶囊' },
+                        { value: 'notch', label: '贴顶刘海' },
+                      ]}
+                      onChange={() => {}}
+                    />
+                  </SettingRow>
+                </div>
+
+                <div className="st-row-disabled" aria-disabled="true">
+                  <SettingRow
+                    title="仅贴顶边缘触发展开"
+                    description="仅顶部停靠模式生效 · 自由模式按胶囊内悬停直接展开"
+                  >
+                    <ToggleSwitch checked={topEdgeTriggerOnly} onChange={() => {}} />
+                  </SettingRow>
+                </div>
+              </>
+            ) : (
+              <>
+                <SettingRow
+                  title="贴边风格"
+                  description="悬浮胶囊顶部保留 8px 呼吸间隙；贴顶刘海紧贴屏幕顶边并附内凹圆角耳翼"
+                >
+                  <SegmentedControl<IslandDockStyle>
+                    value={islandCfg.dockStyle === 'notch' ? 'notch' : 'floating'}
+                    options={[
+                      { value: 'floating', label: '顶部悬浮胶囊' },
+                      { value: 'notch', label: '贴顶刘海' },
+                    ]}
+                    onChange={(v) => patchIsland({ dockStyle: v })}
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  title="所在显示器"
+                  description="多屏环境下可指定灵动岛停靠的显示器（自由模式支持跨屏拖放）"
+                >
+                  <select
+                    className="st-select"
+                    style={{ maxWidth: 250 }}
+                    value={islandCfg.monitorDeviceName || ''}
+                    onChange={(e) => patchIsland({ monitorDeviceName: e.target.value })}
+                    aria-label="选择灵动岛所在显示器"
+                  >
+                    <option value="">自动跟随主显示器</option>
+                    {monitors.map((m) => (
+                      <option key={m.deviceName} value={m.deviceName}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="st-btn st-btn-sm"
+                    onClick={onRefreshMonitors}
+                    title="刷新显示器列表"
+                    aria-label="刷新显示器列表"
+                  >
+                    <RefreshCw size={12} />
+                  </button>
+                </SettingRow>
+
+                <SettingRow
+                  title="快捷水平位置"
+                  description={`左偏/右偏可避开华为超级中转站与居中标签栏，亦支持 Alt 水平微调（${offsetStatusText}）`}
+                >
+                  <button
+                    type="button"
+                    className={`st-btn st-btn-sm ${offsetRounded < -80 ? 'st-btn-primary' : ''}`}
+                    onClick={() =>
+                      ipcClient.send('island:setHorizontalPreset', { preset: 'left' })
+                    }
+                  >
+                    <AlignHorizontalJustifyStart size={13} />
+                    左偏
+                  </button>
+                  <button
+                    type="button"
+                    className={`st-btn st-btn-sm ${offsetRounded === 0 ? 'st-btn-primary' : ''}`}
+                    onClick={() =>
+                      ipcClient.send('island:setHorizontalPreset', { preset: 'center' })
+                    }
+                  >
+                    <AlignCenterHorizontal size={13} />
+                    居中
+                  </button>
+                  <button
+                    type="button"
+                    className={`st-btn st-btn-sm ${offsetRounded > 80 ? 'st-btn-primary' : ''}`}
+                    onClick={() =>
+                      ipcClient.send('island:setHorizontalPreset', { preset: 'right' })
+                    }
+                  >
+                    <AlignHorizontalJustifyEnd size={13} />
+                    右偏
+                  </button>
+                </SettingRow>
+
+                <SettingRow
+                  title="仅贴顶边缘触发展开"
+                  description="开启后需将鼠标推至屏幕最顶边（≤ 4px）才展开，点击浏览器标签页/顶栏按钮不误触"
+                >
+                  <ToggleSwitch
+                    checked={topEdgeTriggerOnly}
+                    onChange={(next) => patchIsland({ topEdgeTriggerOnly: next })}
+                  />
+                </SettingRow>
+              </>
+            )}
 
             <div className="st-divider" />
 
@@ -525,12 +719,9 @@ export const CardsTab: React.FC<CardsTabProps> = ({
     );
   };
 
-  const sourceLabel =
-    track.source === 'spotify'
-      ? 'Spotify SMTC'
-      : track.source === 'kuwo'
-      ? '酷我音乐'
-      : track.source || '等待中';
+  const sourceLabel = track.hasSong
+    ? getPlayerDisplayName(track.source, '等待中')
+    : '等待中';
 
   return (
     <div className="st-stack">
@@ -573,7 +764,7 @@ export const CardsTab: React.FC<CardsTabProps> = ({
                   textOverflow: 'ellipsis',
                 }}
               >
-                {track.hasSong ? track.author || '未知艺术家' : '支持 Spotify / 酷我音乐自动接管'}
+                {track.hasSong ? track.author || '未知艺术家' : '支持网易云 / QQ / Spotify / 酷我等主流播放器'}
               </div>
             </div>
           </div>

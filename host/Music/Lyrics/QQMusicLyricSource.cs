@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -30,52 +31,86 @@ public sealed class QQMusicLyricSource : ILyricSource
         try
         {
             string query = string.IsNullOrWhiteSpace(author) ? title : $"{title} {author}";
-            var candidate = await SearchMusicUAsync(query, title, author, targetDurationMs, cancellationToken)
-                            ?? await SearchLegacyCgiAsync(query, title, author, targetDurationMs, cancellationToken);
-            if (candidate is null) return null;
+            var candidates = await SearchCandidatesAsync(query, title, author, targetDurationMs, cancellationToken);
 
-            // Try QQ PlayLyricInfo first (supports QRC verbatim + LRC + translation + romanization)
-            var (qrcText, lrcText, transText, romaText) = await FetchPlayLyricInfoAsync(candidate.Value.SongId, candidate.Value.SongMid, cancellationToken);
+            static bool IsDurationAligned(int durMs, int? targetMs) =>
+                targetMs is null or <= 30_000 ||
+                durMs <= 0 ||
+                Math.Abs(durMs - targetMs.Value) <= 5_000;
 
-            if (string.IsNullOrWhiteSpace(qrcText) && string.IsNullOrWhiteSpace(lrcText))
+            bool hasHighConfidenceAligned = candidates.Any(c =>
+                c.Score >= 0.78 && IsDurationAligned(c.DurationMs, targetDurationMs));
+
+            string baseTitle = LyricParser.StripHyphenVersionSuffix(title);
+            if (!hasHighConfidenceAligned &&
+                !string.IsNullOrWhiteSpace(baseTitle) &&
+                !string.Equals(baseTitle, title.Trim(), StringComparison.OrdinalIgnoreCase))
             {
-                (lrcText, transText) = await FetchLegacyLyricAsync(candidate.Value.SongMid, cancellationToken);
+                string fallbackQuery = string.IsNullOrWhiteSpace(author) ? baseTitle : $"{baseTitle} {author}";
+                var fallbackCandidates = await SearchCandidatesAsync(fallbackQuery, title, author, targetDurationMs, cancellationToken);
+                MergeCandidates(candidates, fallbackCandidates);
             }
 
-            List<LyricLine> lines;
-            bool isVerbatim = false;
+            if (candidates.Count == 0) return null;
 
-            if (!string.IsNullOrWhiteSpace(qrcText))
+            candidates.Sort((a, b) =>
             {
-                lines = LyricParser.ParseQrc(qrcText, transText, romaText);
-                if (lines.Count > 0)
+                int cmp = b.Rank.CompareTo(a.Rank);
+                return cmp != 0 ? cmp : b.Score.CompareTo(a.Score);
+            });
+
+            int maxTries = Math.Min(2, candidates.Count);
+            for (int i = 0; i < maxTries; i++)
+            {
+                var candidate = candidates[i];
+
+                // Try QQ PlayLyricInfo first (supports QRC verbatim + LRC + translation + romanization)
+                var (qrcText, lrcText, transText, romaText) = await FetchPlayLyricInfoAsync(candidate.SongId, candidate.SongMid, cancellationToken);
+
+                if (string.IsNullOrWhiteSpace(qrcText) && string.IsNullOrWhiteSpace(lrcText))
                 {
-                    isVerbatim = true;
+                    (lrcText, transText) = await FetchLegacyLyricAsync(candidate.SongMid, cancellationToken);
+                }
+
+                List<LyricLine> lines;
+                bool isVerbatim = false;
+
+                if (!string.IsNullOrWhiteSpace(qrcText))
+                {
+                    lines = LyricParser.ParseQrc(qrcText, transText, romaText);
+                    if (lines.Count > 0)
+                    {
+                        isVerbatim = true;
+                    }
+                    else
+                    {
+                        lines = LyricParser.ParseLrc(lrcText ?? "", transText, romaText);
+                    }
                 }
                 else
                 {
                     lines = LyricParser.ParseLrc(lrcText ?? "", transText, romaText);
                 }
-            }
-            else
-            {
-                lines = LyricParser.ParseLrc(lrcText ?? "", transText, romaText);
+
+                if (lines.Count == 0 && i + 1 < maxTries) continue;
+
+                string coverUrl = string.IsNullOrWhiteSpace(candidate.AlbumMid)
+                    ? ""
+                    : $"https://y.gtimg.cn/music/photo_new/T002R500x500M000{candidate.AlbumMid}.jpg";
+
+                return new LyricSearchResult(
+                    Source: Name,
+                    MatchedTitle: candidate.Title,
+                    MatchedArtist: candidate.Artist,
+                    Album: candidate.Album,
+                    CoverUrl: coverUrl,
+                    DurationMs: candidate.DurationMs,
+                    IsVerbatim: isVerbatim,
+                    Score: candidate.Score,
+                    Lines: lines);
             }
 
-            string coverUrl = string.IsNullOrWhiteSpace(candidate.Value.AlbumMid)
-                ? ""
-                : $"https://y.gtimg.cn/music/photo_new/T002R500x500M000{candidate.Value.AlbumMid}.jpg";
-
-            return new LyricSearchResult(
-                Source: Name,
-                MatchedTitle: candidate.Value.Title,
-                MatchedArtist: candidate.Value.Artist,
-                Album: candidate.Value.Album,
-                CoverUrl: coverUrl,
-                DurationMs: candidate.Value.DurationMs,
-                IsVerbatim: isVerbatim,
-                Score: candidate.Value.Score,
-                Lines: lines);
+            return null;
         }
         catch
         {
@@ -91,9 +126,50 @@ public sealed class QQMusicLyricSource : ILyricSource
         string Album,
         string AlbumMid,
         int DurationMs,
-        double Score);
+        double Score,
+        double Rank);
 
-    private static async Task<QQCandidate?> SearchMusicUAsync(string query, string title, string author, int? targetDurationMs, CancellationToken ct)
+    private static async Task<List<QQCandidate>> SearchCandidatesAsync(
+        string query,
+        string title,
+        string author,
+        int? targetDurationMs,
+        CancellationToken ct)
+    {
+        var list = await SearchMusicUAsync(query, title, author, targetDurationMs, ct);
+        if (list.Count > 0) return list;
+        return await SearchLegacyCgiAsync(query, title, author, targetDurationMs, ct);
+    }
+
+    private static void MergeCandidates(List<QQCandidate> target, List<QQCandidate> incoming)
+    {
+        if (incoming.Count == 0) return;
+
+        var indexByMid = new Dictionary<string, int>(target.Count + incoming.Count, StringComparer.Ordinal);
+        for (int i = 0; i < target.Count; i++)
+        {
+            indexByMid.TryAdd(target[i].SongMid, i);
+        }
+
+        foreach (var cand in incoming)
+        {
+            if (indexByMid.TryGetValue(cand.SongMid, out int idx))
+            {
+                var cur = target[idx];
+                if (cand.Rank > cur.Rank || (Math.Abs(cand.Rank - cur.Rank) < 1e-9 && cand.Score > cur.Score))
+                {
+                    target[idx] = cand;
+                }
+            }
+            else
+            {
+                indexByMid[cand.SongMid] = target.Count;
+                target.Add(cand);
+            }
+        }
+    }
+
+    private static async Task<List<QQCandidate>> SearchMusicUAsync(string query, string title, string author, int? targetDurationMs, CancellationToken ct)
     {
         var reqObj = new
         {
@@ -118,7 +194,7 @@ public sealed class QQMusicLyricSource : ILyricSource
             string bodyJson = JsonSerializer.Serialize(reqObj);
             using var content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
             using var resp = await Http.PostAsync("https://u.y.qq.com/cgi-bin/musicu.fcg", content, ct);
-            if (!resp.IsSuccessStatusCode) return null;
+            if (!resp.IsSuccessStatusCode) return new List<QQCandidate>();
 
             string json = await resp.Content.ReadAsStringAsync(ct);
             using var doc = JsonDocument.Parse(json);
@@ -126,35 +202,35 @@ public sealed class QQMusicLyricSource : ILyricSource
             if (doc.RootElement.TryGetProperty("code", out var rootCodeEl) &&
                 rootCodeEl.TryGetInt32(out int rootCode) && rootCode != 0)
             {
-                return null;
+                return new List<QQCandidate>();
             }
             if (TryNavigate(doc.RootElement, out var reqCodeEl, "req", "code") &&
                 reqCodeEl.TryGetInt32(out int reqCode) && reqCode != 0)
             {
-                return null;
+                return new List<QQCandidate>();
             }
 
             if (!TryNavigate(doc.RootElement, out var listEl, "req", "data", "body", "song", "list") ||
                 listEl.ValueKind != JsonValueKind.Array)
             {
-                return null;
+                return new List<QQCandidate>();
             }
 
-            return PickBestCandidate(listEl, title, author, targetDurationMs);
+            return ExtractCandidates(listEl, title, author, targetDurationMs);
         }
         catch
         {
-            return null;
+            return new List<QQCandidate>();
         }
     }
 
-    private static async Task<QQCandidate?> SearchLegacyCgiAsync(string query, string title, string author, int? targetDurationMs, CancellationToken ct)
+    private static async Task<List<QQCandidate>> SearchLegacyCgiAsync(string query, string title, string author, int? targetDurationMs, CancellationToken ct)
     {
         try
         {
             string url = $"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={Uri.EscapeDataString(query)}&p=1&n=8&format=json&cr=1&new_json=1";
             using var resp = await Http.GetAsync(url, ct);
-            if (!resp.IsSuccessStatusCode) return null;
+            if (!resp.IsSuccessStatusCode) return new List<QQCandidate>();
 
             string json = (await resp.Content.ReadAsStringAsync(ct)).Trim();
             // Unwrap JSONP callback(...) if QQ returns wrapped output
@@ -172,21 +248,25 @@ public sealed class QQMusicLyricSource : ILyricSource
             if (!TryNavigate(doc.RootElement, out var listEl, "data", "song", "list") ||
                 listEl.ValueKind != JsonValueKind.Array)
             {
-                return null;
+                return new List<QQCandidate>();
             }
 
-            return PickBestCandidate(listEl, title, author, targetDurationMs);
+            return ExtractCandidates(listEl, title, author, targetDurationMs);
         }
         catch
         {
-            return null;
+            return new List<QQCandidate>();
         }
     }
 
-    private static QQCandidate? PickBestCandidate(JsonElement listEl, string title, string author, int? targetDurationMs)
+    private static List<QQCandidate> ExtractCandidates(JsonElement listEl, string title, string author, int? targetDurationMs)
     {
-        QQCandidate? best = null;
-        double bestRank = double.NegativeInfinity;
+        var candidates = new List<QQCandidate>();
+        bool queryMentionsPiano =
+            title.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+            author.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+            title.Contains("钢琴", StringComparison.Ordinal) ||
+            author.Contains("钢琴", StringComparison.Ordinal);
 
         int idx = 0;
         foreach (var song in listEl.EnumerateArray())
@@ -204,8 +284,20 @@ public sealed class QQMusicLyricSource : ILyricSource
             double score = LyricParser.ScoreCandidate(title, author, sName, sArtist);
             int durMs = song.TryGetProperty("interval", out var ivEl) && ivEl.TryGetInt32(out int secs) ? secs * 1000 : 0;
 
+            bool isUnrequestedPianoArtist = !queryMentionsPiano &&
+                (sArtist.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+                 sArtist.Contains("钢琴", StringComparison.Ordinal));
+            if (isUnrequestedPianoArtist)
+            {
+                score = Math.Max(0.0, score - 0.12);
+            }
+
+            bool highArtistMatch = !string.IsNullOrWhiteSpace(author) &&
+                                   LyricParser.ComputeTextSimilarity(author, sArtist) >= 0.80;
+            int maxCrossScriptIdx = highArtistMatch ? 8 : 5;
             if (score < 0.42 &&
-                curIdx < 3 &&
+                !isUnrequestedPianoArtist &&
+                curIdx < maxCrossScriptIdx &&
                 LyricParser.IsCrossScriptArtist(title, sName) &&
                 !LyricParser.HasUnrequestedVersionTag(title, sName) &&
                 targetDurationMs is > 30_000 &&
@@ -217,27 +309,27 @@ public sealed class QQMusicLyricSource : ILyricSource
             if (score < 0.42) continue;
 
             double rank = score + LyricParser.ComputeDurationAdjustment(durMs, targetDurationMs);
-
-            if (best is null || rank > bestRank)
+            if (LyricParser.HasUnrequestedVersionTag(title, sName))
             {
-                bestRank = rank;
-                string albumName = "";
-                string albumMid = "";
-                if (song.TryGetProperty("album", out var albEl) && albEl.ValueKind == JsonValueKind.Object)
-                {
-                    albumName = albEl.TryGetProperty("name", out var an) ? (an.GetString() ?? "") : "";
-                    albumMid = albEl.TryGetProperty("mid", out var am) ? (am.GetString() ?? "") : "";
-                }
-                else
-                {
-                    albumName = song.TryGetProperty("albumname", out var an) ? (an.GetString() ?? "") : "";
-                    albumMid = song.TryGetProperty("albummid", out var am) ? (am.GetString() ?? "") : "";
-                }
-                best = new QQCandidate(id, mid, sName, sArtist, albumName, albumMid, durMs, score);
+                rank -= 0.15;
             }
+
+            string albumName = "";
+            string albumMid = "";
+            if (song.TryGetProperty("album", out var albEl) && albEl.ValueKind == JsonValueKind.Object)
+            {
+                albumName = albEl.TryGetProperty("name", out var an) ? (an.GetString() ?? "") : "";
+                albumMid = albEl.TryGetProperty("mid", out var am) ? (am.GetString() ?? "") : "";
+            }
+            else
+            {
+                albumName = song.TryGetProperty("albumname", out var an) ? (an.GetString() ?? "") : "";
+                albumMid = song.TryGetProperty("albummid", out var am) ? (am.GetString() ?? "") : "";
+            }
+            candidates.Add(new QQCandidate(id, mid, sName, sArtist, albumName, albumMid, durMs, score, rank));
         }
 
-        return best;
+        return candidates;
     }
 
     private static async Task<(string? Qrc, string? Lrc, string? Trans, string? Roma)> FetchPlayLyricInfoAsync(long songId, string songMid, CancellationToken ct)

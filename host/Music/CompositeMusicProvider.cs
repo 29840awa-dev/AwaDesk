@@ -1,41 +1,65 @@
 using System;
+using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace AwaDesk.Music;
 
 /// <summary>
-/// Dual-engine music provider combining Spotify (Windows SMTC) and Kuwo Music (native window + CoreAudio meter).
-/// Automatically switches to whichever player is actively playing; if both play simultaneously, prefers the most
-/// recently active one (defaulting to Spotify); if both are paused, preserves the last active player's snapshot.
+/// Dual-engine music provider combining the universal Windows SMTC engine (NetEase, QQ Music, KuGou,
+/// Soda Music, Apple Music, Spotify, LX Music, Kuwo new, etc.) and legacy Kuwo Music (native window +
+/// CoreAudio meter). Automatically switches to whichever player is actively playing; if new Kuwo exposes
+/// both SMTC and legacy window simultaneously, unconditionally prefers the SMTC session for timeline and
+/// media control support.
 /// </summary>
 public sealed class CompositeMusicProvider : IMusicProvider, IMediaControlProvider
 {
+    private enum ActiveEngine
+    {
+        None = 0,
+        Smtc = 1,
+        Kuwo = 2
+    }
+
     private readonly SmtcMusicProvider _smtc;
     private readonly KuwoMusicProvider _kuwo;
     private readonly Func<string>? _providerModeGetter;
 
     private volatile string? _activeSourceId;
-    private string? _lastPlayingSourceId;
+    private ActiveEngine _activeEngine;
+    private ActiveEngine _lastPlayingEngine;
     private bool _wasSmtcPlaying;
     private bool _wasKuwoPlaying;
     private bool _disposed;
 
     public string Id => "composite";
 
-    public CompositeMusicProvider(string? coversDirectory = null, Func<string>? providerModeGetter = null)
+    public CompositeMusicProvider(
+        string? coversDirectory = null,
+        Func<string>? providerModeGetter = null,
+        Func<bool>? allowBrowserSmtcGetter = null)
     {
-        _smtc = new SmtcMusicProvider(coversDirectory);
+        _smtc = new SmtcMusicProvider(coversDirectory, allowBrowserSmtcGetter);
         _kuwo = new KuwoMusicProvider();
         _providerModeGetter = providerModeGetter;
     }
+
+    public IReadOnlyList<SmtcSessionSnapshot> GetDetectedSmtcSessionsSnapshot()
+        => _disposed ? Array.Empty<SmtcSessionSnapshot>() : _smtc.GetDetectedSessionsSnapshot();
+
+    public Task<IReadOnlyList<SmtcSessionSnapshot>> GetDetectedSmtcSessionsSnapshotAsync(CancellationToken ct = default)
+        => _disposed
+            ? Task.FromResult<IReadOnlyList<SmtcSessionSnapshot>>(Array.Empty<SmtcSessionSnapshot>())
+            : _smtc.GetDetectedSessionsSnapshotAsync(ct);
 
     public bool TryPoll(out PlaybackSnapshot snapshot)
     {
         string mode = (_providerModeGetter?.Invoke() ?? "auto").Trim().ToLowerInvariant();
         bool enableSmtc = mode != "kuwo";
-        bool enableKuwo = mode != "spotify";
+        // Retain backward compatibility with legacy "spotify" config value alongside new "smtc"
+        bool enableKuwo = mode != "smtc" && mode != "spotify";
 
-        snapshot = new PlaybackSnapshot(false, "", "", true, SourceId: _activeSourceId ?? (enableSmtc ? "spotify" : "kuwo"));
+        snapshot = new PlaybackSnapshot(false, "", "", true, SourceId: _activeSourceId ?? (enableSmtc ? _smtc.Id : _kuwo.Id));
         if (_disposed) return false;
 
         bool smtcOk = false;
@@ -57,71 +81,93 @@ public sealed class CompositeMusicProvider : IMusicProvider, IMediaControlProvid
         bool smtcPlaying = smtcHas && !smtcSnap.IsPaused;
         bool kuwoPlaying = kuwoHas && !kuwoSnap.IsPaused;
 
-        if (smtcPlaying && kuwoPlaying)
+        string smtcSourceId = string.IsNullOrWhiteSpace(smtcSnap.SourceId) ? _smtc.Id : smtcSnap.SourceId;
+        // If newer Kuwo exposes both SMTC and legacy desktop window, always prefer SMTC for timeline & controls
+        bool smtcIsNewKuwo = smtcHas && string.Equals(smtcSourceId, "kuwo_smtc", StringComparison.OrdinalIgnoreCase);
+
+        if (smtcIsNewKuwo)
         {
-            // Both actively playing: prefer whichever just started playing, else last active (defaulting to Spotify)
+            _activeEngine = ActiveEngine.Smtc;
+            _activeSourceId = smtcSourceId;
+            if (smtcPlaying) _lastPlayingEngine = ActiveEngine.Smtc;
+            snapshot = smtcSnap;
+        }
+        else if (smtcPlaying && kuwoPlaying)
+        {
+            // Both actively playing: prefer whichever just started playing, else last active (defaulting to SMTC)
             bool smtcJustStarted = !_wasSmtcPlaying;
             bool kuwoJustStarted = !_wasKuwoPlaying;
 
             if (smtcJustStarted && !kuwoJustStarted)
             {
-                _activeSourceId = _smtc.Id;
-                _lastPlayingSourceId = _smtc.Id;
+                _activeEngine = ActiveEngine.Smtc;
+                _activeSourceId = smtcSourceId;
+                _lastPlayingEngine = ActiveEngine.Smtc;
                 snapshot = smtcSnap;
             }
             else if (kuwoJustStarted && !smtcJustStarted)
             {
+                _activeEngine = ActiveEngine.Kuwo;
                 _activeSourceId = _kuwo.Id;
-                _lastPlayingSourceId = _kuwo.Id;
+                _lastPlayingEngine = ActiveEngine.Kuwo;
                 snapshot = kuwoSnap;
             }
-            else if (string.Equals(_lastPlayingSourceId, _kuwo.Id, StringComparison.Ordinal))
+            else if (_lastPlayingEngine == ActiveEngine.Kuwo)
             {
+                _activeEngine = ActiveEngine.Kuwo;
                 _activeSourceId = _kuwo.Id;
                 snapshot = kuwoSnap;
             }
             else
             {
-                _activeSourceId = _smtc.Id;
-                _lastPlayingSourceId = _smtc.Id;
+                _activeEngine = ActiveEngine.Smtc;
+                _activeSourceId = smtcSourceId;
+                _lastPlayingEngine = ActiveEngine.Smtc;
                 snapshot = smtcSnap;
             }
         }
         else if (smtcPlaying)
         {
-            _activeSourceId = _smtc.Id;
-            _lastPlayingSourceId = _smtc.Id;
+            _activeEngine = ActiveEngine.Smtc;
+            _activeSourceId = smtcSourceId;
+            _lastPlayingEngine = ActiveEngine.Smtc;
             snapshot = smtcSnap;
         }
         else if (kuwoPlaying)
         {
+            _activeEngine = ActiveEngine.Kuwo;
             _activeSourceId = _kuwo.Id;
-            _lastPlayingSourceId = _kuwo.Id;
+            _lastPlayingEngine = ActiveEngine.Kuwo;
             snapshot = kuwoSnap;
         }
         else
         {
             // Neither playing: retain last active player's snapshot if it still has a track
-            if (string.Equals(_activeSourceId, _smtc.Id, StringComparison.Ordinal) && smtcHas)
+            if (_activeEngine == ActiveEngine.Smtc && smtcHas)
             {
+                _activeSourceId = smtcSourceId;
                 snapshot = smtcSnap;
             }
-            else if (string.Equals(_activeSourceId, _kuwo.Id, StringComparison.Ordinal) && kuwoHas)
+            else if (_activeEngine == ActiveEngine.Kuwo && kuwoHas)
             {
+                _activeSourceId = _kuwo.Id;
                 snapshot = kuwoSnap;
             }
             else if (smtcHas)
             {
-                _activeSourceId = _smtc.Id;
+                _activeEngine = ActiveEngine.Smtc;
+                _activeSourceId = smtcSourceId;
                 snapshot = smtcSnap;
             }
             else if (kuwoHas)
             {
+                _activeEngine = ActiveEngine.Kuwo;
                 _activeSourceId = _kuwo.Id;
                 snapshot = kuwoSnap;
             }
             else
             {
+                _activeEngine = ActiveEngine.None;
                 _activeSourceId = null;
             }
         }
@@ -135,9 +181,9 @@ public sealed class CompositeMusicProvider : IMusicProvider, IMediaControlProvid
     {
         if (_disposed) return null;
         string? active = _activeSourceId;
-        if (string.Equals(active, _smtc.Id, StringComparison.Ordinal)) return _smtc;
-        if (string.Equals(active, _kuwo.Id, StringComparison.Ordinal)) return _kuwo;
-        return null;
+        if (string.IsNullOrEmpty(active)) return null;
+        if (string.Equals(active, _kuwo.Id, StringComparison.OrdinalIgnoreCase)) return _kuwo;
+        return _smtc;
     }
 
     public MediaControlCapabilities GetCapabilities()

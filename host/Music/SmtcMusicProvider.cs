@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -15,9 +17,12 @@ using Windows.Storage.Streams;
 namespace AwaDesk.Music;
 
 /// <summary>
-/// Windows SMTC (GlobalSystemMediaTransportControls) driver dedicated to Spotify Desktop / Store app.
-/// Strictly matches only Spotify sessions (never Chrome/Edge/WeChat video sessions), updates cached state
-/// via WinRT events with timeout-protected async reads, and serves TryPoll() lock-fast without blocking.
+/// Universal Windows SMTC (GlobalSystemMediaTransportControls) music engine supporting mainstream
+/// domestic and international desktop music players (NetEase Cloud Music, QQ Music, KuGou, Kuwo new,
+/// Soda Music, Apple Music, LX Music, YesPlayMusic, MusicFree, Foobar2000, AIMP, MusicBee, TIDAL,
+/// Spotify, etc.) plus optional non-video browser music sessions.
+/// Updates cached state via WinRT events with timeout-protected async reads and serves TryPoll()
+/// lock-fast without blocking.
 /// </summary>
 public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
 {
@@ -26,10 +31,82 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
     private const int MediaPropsTimeoutMs = 1500;
     private const int ThumbnailTimeoutMs = 800;
 
+    private sealed record PlayerRule(
+        string SourceId,
+        string DisplayName,
+        string[] Keywords,
+        string[] ProcessNames,
+        bool UseTokenMatch = false,
+        bool IsBrowser = false);
+
+    private sealed record CandidateSession(
+        GlobalSystemMediaTransportControlsSession Session,
+        string Aumid,
+        string SourceId,
+        string DisplayName,
+        string[] ProcessNames,
+        bool IsBrowser,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus Status,
+        bool IsPlaying,
+        bool IsBound,
+        bool IsLastActive,
+        bool IsSystemCurrent,
+        bool HasKnownTitle);
+
+    private static readonly PlayerRule[] NativeMusicRules =
+    {
+        new("spotify", "Spotify", new[] { "spotify" }, new[] { "Spotify" }),
+        new("netease", "网易云音乐", new[] { "cloudmusic", "netease" }, new[] { "cloudmusic" }),
+        new("qqmusic", "QQ 音乐", new[] { "qqmusic", "tencent.qqmusic" }, new[] { "QQMusic" }),
+        new("kugou", "酷狗音乐", new[] { "kugou" }, new[] { "KuGou" }),
+        new("kuwo_smtc", "酷我音乐", new[] { "kuwo", "kwmusic" }, new[] { "kwmusic", "KuwoMusic" }),
+        new("sodamusic", "汽水音乐", new[] { "sodamusic", "qishui", "douyinmusic", "luna" }, new[] { "SodaMusic", "QishuiMusic" }),
+        new("applemusic", "Apple Music", new[] { "applemusic", "appleinc.applemusic" }, new[] { "AppleMusic" }),
+        new("lxmusic", "洛雪音乐", new[] { "lx-music", "lxmusic" }, new[] { "lx-music-desktop" }),
+        new("yesplaymusic", "YesPlayMusic", new[] { "yesplaymusic" }, new[] { "YesPlayMusic" }),
+        new("musicfree", "MusicFree", new[] { "musicfree" }, new[] { "MusicFree" }),
+        new("foobar2000", "Foobar2000", new[] { "foobar2000" }, new[] { "foobar2000" }),
+        new("aimp", "AIMP", new[] { "aimp" }, new[] { "AIMP" }),
+        new("musicbee", "MusicBee", new[] { "musicbee" }, new[] { "MusicBee" }),
+        new("tidal", "TIDAL", new[] { "tidal" }, new[] { "TIDAL" }),
+        new("qobuz", "Qobuz", new[] { "qobuz" }, new[] { "Qobuz" }),
+        new("ytmusic", "YouTube Music", new[] { "ytmdesktop", "youtube-music" }, new[] { "YouTube Music Desktop App", "ytmdesktop", "YouTube Music" }),
+        new("cider", "Cider", new[] { "cider" }, new[] { "Cider" }),
+        new("harmonoid", "Harmonoid", new[] { "harmonoid" }, new[] { "harmonoid" }),
+        new("dopamine", "Dopamine", new[] { "dopamine" }, new[] { "Dopamine" }),
+        new("hyplayer", "HyPlayer", new[] { "hyplayer" }, new[] { "HyPlayer" }),
+        new("saltplayer", "Salt Player", new[] { "saltplayer" }, new[] { "SaltPlayer" }),
+    };
+
+    // Communication and pure video apps are strictly blocked (checked after NativeMusicRules so
+    // qqmusic / douyinmusic are never affected).
+    private static readonly string[] ExcludedNonMusicKeywords =
+    {
+        "wechat", "weixin", "wechatappex",
+        "tencent.qq", "qq.exe", "\\qq", "tim.exe",
+        "dingtalk", "feishu", "lark",
+        "potplayer", "vlc", "mpv", "kmplayer", "mpc-hc", "mpc-be", "zunevideo",
+        "bilibili", "iqiyi", "qiyi", "youku", "qqlive", "tencentvideo", "douyin",
+        "discord", "msteams", "ms-teams", "telegram", "zoom"
+    };
+
+    private static readonly PlayerRule[] BrowserRules =
+    {
+        new("browser_chrome", "Chrome 网页音乐", new[] { "chrome" }, new[] { "chrome" }, IsBrowser: true),
+        new("browser_edge", "Edge 网页音乐", new[] { "msedge", "microsoftedge", "edge" }, new[] { "msedge" }, UseTokenMatch: true, IsBrowser: true),
+        new("browser_firefox", "Firefox 网页音乐", new[] { "firefox" }, new[] { "firefox" }, IsBrowser: true),
+        new("browser_brave", "Brave 网页音乐", new[] { "brave" }, new[] { "brave" }, IsBrowser: true),
+        new("browser_arc", "Arc 网页音乐", new[] { "thebrowsercompany", "arc" }, new[] { "Arc" }, UseTokenMatch: true, IsBrowser: true),
+        new("browser_opera", "Opera 网页音乐", new[] { "opera" }, new[] { "opera" }, IsBrowser: true),
+        new("browser_vivaldi", "Vivaldi 网页音乐", new[] { "vivaldi" }, new[] { "vivaldi" }, IsBrowser: true),
+    };
+
     private readonly string _coversDir;
+    private readonly Func<bool>? _allowBrowserSmtcGetter;
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly object _sessionLock = new();
     private readonly object _stateLock = new();
+    private readonly ConcurrentDictionary<string, string> _knownSessionTitles = new(StringComparer.OrdinalIgnoreCase);
 
     private GlobalSystemMediaTransportControlsSessionManager? _manager;
     private GlobalSystemMediaTransportControlsSession? _session;
@@ -37,10 +114,17 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
     private int _mediaRefreshSeq;
     private long _lastInitAttemptTickMs;
     private long _lastRescanTickMs;
+    private bool _lastAllowBrowserSmtc;
     private bool _disposed;
 
     // Event-updated memory snapshot read by TryPoll() without blocking
     private bool _hasSession;
+    private string _activeSourceId = "smtc";
+    private string _activeDisplayName = "";
+    private string[] _activeProcessNames = Array.Empty<string>();
+    private string _activeAumid = "";
+    private string _lastActiveAumid = "";
+    private bool _activeIsBrowser;
     private string _title = "";
     private string _artist = "";
     private string _album = "";
@@ -57,9 +141,31 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
     private DateTimeOffset _timelineLastUpdatedUtc;
     private long _seekGuardUntilTickMs;
 
-    public string Id => "spotify";
+    public string Id => "smtc";
 
-    public SmtcMusicProvider(string? coversDirectory = null)
+    public string CurrentSourceId
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _hasSession && !string.IsNullOrEmpty(_activeSourceId) ? _activeSourceId : Id;
+            }
+        }
+    }
+
+    public string CurrentDisplayName
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _hasSession ? _activeDisplayName : "";
+            }
+        }
+    }
+
+    public SmtcMusicProvider(string? coversDirectory = null, Func<bool>? allowBrowserSmtcGetter = null)
     {
         _coversDir = string.IsNullOrWhiteSpace(coversDirectory)
             ? Path.Combine(
@@ -68,6 +174,8 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                 "cache",
                 "covers")
             : coversDirectory;
+        _allowBrowserSmtcGetter = allowBrowserSmtcGetter;
+        _lastAllowBrowserSmtc = allowBrowserSmtcGetter?.Invoke() ?? false;
 
         TryStartManagerInit();
     }
@@ -88,22 +196,25 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             return true;
         }
 
-        // Low-frequency safety check (every 2s) in case an SMTC session/timeline event was missed
-        if (now - _lastRescanTickMs >= SessionRescanIntervalMs)
+        // React immediately when the user toggles AllowBrowserSmtc in Settings
+        bool allowBrowser = GetAllowBrowserSmtc();
+        if (allowBrowser != _lastAllowBrowserSmtc)
+        {
+            _lastAllowBrowserSmtc = allowBrowser;
+            _lastRescanTickMs = now;
+            RefreshSessionBinding();
+        }
+        // Low-frequency safety check (every 2s) in case an SMTC session/playback/timeline event was missed
+        else if (now - _lastRescanTickMs >= SessionRescanIntervalMs)
         {
             _lastRescanTickMs = now;
-            if (!_hasSession)
+            RefreshSessionBinding();
+
+            GlobalSystemMediaTransportControlsSession? currentSession;
+            lock (_sessionLock) { currentSession = _session; }
+            if (currentSession is not null)
             {
-                RefreshSessionBinding();
-            }
-            else
-            {
-                GlobalSystemMediaTransportControlsSession? currentSession;
-                lock (_sessionLock) { currentSession = _session; }
-                if (currentSession is not null)
-                {
-                    ReadPlaybackAndTimelineSync(currentSession);
-                }
+                ReadPlaybackAndTimelineSync(currentSession);
             }
         }
 
@@ -115,6 +226,7 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             }
 
             int? reportedPosMs = null;
+            int? reportedDurMs = null;
             if (_hasTimeline)
             {
                 double rawPos = _timelineBasePosMs;
@@ -127,9 +239,10 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                     }
                 }
 
-                if (_timelineEndMs > 0)
+                if (_timelineEndMs > 1000)
                 {
                     rawPos = Math.Clamp(rawPos, 0.0, _timelineEndMs);
+                    reportedDurMs = _timelineEndMs;
                 }
                 else
                 {
@@ -139,17 +252,30 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                 reportedPosMs = (int)Math.Round(rawPos);
             }
 
+            string sourceId = string.IsNullOrEmpty(_activeSourceId) ? Id : _activeSourceId;
             snapshot = new PlaybackSnapshot(
                 HasSong: true,
                 Title: _title,
                 Author: _artist,
                 IsPaused: _isPaused,
                 ReportedPositionMs: reportedPosMs,
-                ReportedDurationMs: _timelineEndMs > 0 ? _timelineEndMs : null,
+                ReportedDurationMs: reportedDurMs,
                 Album: string.IsNullOrWhiteSpace(_album) ? null : _album,
                 LocalCoverUrl: string.IsNullOrWhiteSpace(_localCoverUrl) ? null : _localCoverUrl,
-                SourceId: Id);
+                SourceId: sourceId);
             return true;
+        }
+    }
+
+    private bool GetAllowBrowserSmtc()
+    {
+        try
+        {
+            return _allowBrowserSmtcGetter?.Invoke() ?? false;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -206,7 +332,24 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
     {
         if (_disposed) return;
 
-        GlobalSystemMediaTransportControlsSession? matched = null;
+        bool allowBrowser = GetAllowBrowserSmtc();
+        _lastAllowBrowserSmtc = allowBrowser;
+
+        CandidateSession? best = null;
+        string prevBoundAumid;
+        string lastActiveAumid;
+        GlobalSystemMediaTransportControlsSession? currentBoundSession;
+
+        lock (_sessionLock)
+        {
+            currentBoundSession = _session;
+        }
+        lock (_stateLock)
+        {
+            prevBoundAumid = _activeAumid;
+            lastActiveAumid = _lastActiveAumid;
+        }
+
         try
         {
             GlobalSystemMediaTransportControlsSessionManager? mgr;
@@ -214,29 +357,79 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             if (mgr is null) return;
 
             var sessions = mgr.GetSessions();
-            if (sessions is not null)
+            if (sessions is null || sessions.Count == 0)
             {
-                foreach (var s in sessions)
+                DetachAndClear();
+                return;
+            }
+
+            GlobalSystemMediaTransportControlsSession? sysCurrent = null;
+            string sysCurrentAumid = "";
+            try
+            {
+                sysCurrent = mgr.GetCurrentSession();
+                if (sysCurrent is not null)
                 {
-                    if (s is null || !IsSpotifySession(s)) continue;
-
-                    if (matched is null)
-                    {
-                        matched = s;
-                    }
-
-                    try
-                    {
-                        var pb = s.GetPlaybackInfo();
-                        if (pb is not null &&
-                            pb.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
-                        {
-                            matched = s;
-                            break;
-                        }
-                    }
-                    catch { }
+                    sysCurrentAumid = SafeGetAumid(sysCurrent);
                 }
+            }
+            catch { }
+
+            var candidates = new List<CandidateSession>(sessions.Count);
+            foreach (var s in sessions)
+            {
+                if (s is null) continue;
+                string aumid = SafeGetAumid(s);
+                if (string.IsNullOrWhiteSpace(aumid)) continue;
+
+                GlobalSystemMediaTransportControlsSessionPlaybackInfo? pb = null;
+                try { pb = s.GetPlaybackInfo(); } catch { }
+
+                MediaPlaybackType? pbType = pb?.PlaybackType;
+                if (!TryIdentifyPlayer(
+                        aumid,
+                        allowBrowser,
+                        pbType,
+                        out string sourceId,
+                        out string displayName,
+                        out string[] processNames,
+                        out bool isBrowser))
+                {
+                    continue;
+                }
+
+                var status = pb?.PlaybackStatus ?? GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed;
+                bool isPlaying = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                bool isBound = ReferenceEquals(s, currentBoundSession) ||
+                               (!string.IsNullOrEmpty(prevBoundAumid) &&
+                                string.Equals(aumid, prevBoundAumid, StringComparison.OrdinalIgnoreCase));
+                bool isLastActive = !string.IsNullOrEmpty(lastActiveAumid) &&
+                                    string.Equals(aumid, lastActiveAumid, StringComparison.OrdinalIgnoreCase);
+                bool isSysCurrent = sysCurrent is not null &&
+                                    (ReferenceEquals(s, sysCurrent) ||
+                                     (!string.IsNullOrEmpty(sysCurrentAumid) &&
+                                      string.Equals(aumid, sysCurrentAumid, StringComparison.OrdinalIgnoreCase)));
+                bool hasKnownTitle = _knownSessionTitles.TryGetValue(aumid, out string? cachedTitle) &&
+                                     !string.IsNullOrWhiteSpace(cachedTitle);
+
+                candidates.Add(new CandidateSession(
+                    Session: s,
+                    Aumid: aumid,
+                    SourceId: sourceId,
+                    DisplayName: displayName,
+                    ProcessNames: processNames,
+                    IsBrowser: isBrowser,
+                    Status: status,
+                    IsPlaying: isPlaying,
+                    IsBound: isBound,
+                    IsLastActive: isLastActive,
+                    IsSystemCurrent: isSysCurrent,
+                    HasKnownTitle: hasKnownTitle));
+            }
+
+            if (candidates.Count > 0)
+            {
+                best = SelectBestCandidate(candidates);
             }
         }
         catch
@@ -244,40 +437,114 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             return;
         }
 
-        bool changed = false;
+        if (best is null)
+        {
+            DetachAndClear();
+            return;
+        }
+
+        bool sessionChanged = false;
+        bool playerChanged = !string.Equals(prevBoundAumid, best.Aumid, StringComparison.OrdinalIgnoreCase);
+
         lock (_sessionLock)
         {
             if (_disposed) return;
 
-            if (!ReferenceEquals(_session, matched))
+            if (!ReferenceEquals(_session, best.Session))
             {
                 DetachSessionLocked();
-                if (matched is not null)
-                {
-                    _session = matched;
-                    _session.MediaPropertiesChanged += OnMediaPropertiesChanged;
-                    _session.PlaybackInfoChanged += OnPlaybackInfoChanged;
-                    _session.TimelinePropertiesChanged += OnTimelinePropertiesChanged;
-                }
-                changed = true;
+                _session = best.Session;
+                _session.MediaPropertiesChanged += OnMediaPropertiesChanged;
+                _session.PlaybackInfoChanged += OnPlaybackInfoChanged;
+                _session.TimelinePropertiesChanged += OnTimelinePropertiesChanged;
+                sessionChanged = true;
             }
         }
 
-        if (matched is null)
+        lock (_stateLock)
         {
-            ClearCachedState();
-            return;
-        }
-
-        if (changed)
-        {
-            lock (_stateLock)
+            _hasSession = true;
+            _activeSourceId = best.SourceId;
+            _activeDisplayName = best.DisplayName;
+            _activeProcessNames = best.ProcessNames;
+            _activeAumid = best.Aumid;
+            _activeIsBrowser = best.IsBrowser;
+            if (best.IsPlaying || string.IsNullOrEmpty(_lastActiveAumid))
             {
-                _hasSession = true;
+                _lastActiveAumid = best.Aumid;
             }
-            ReadPlaybackAndTimelineSync(matched);
-            TriggerMediaPropertiesRefresh(matched);
+
+            if (playerChanged)
+            {
+                _title = "";
+                _artist = "";
+                _album = "";
+                _localCoverUrl = "";
+                _trackKey = "";
+                _isPaused = !best.IsPlaying;
+                _canPlayPause = false;
+                _canPrevious = false;
+                _canNext = false;
+                _canSeek = false;
+                _hasTimeline = false;
+                _timelineBasePosMs = 0;
+                _timelineEndMs = 0;
+                _timelineLastUpdatedUtc = default;
+                _seekGuardUntilTickMs = 0;
+            }
         }
+
+        if (sessionChanged || playerChanged)
+        {
+            ReadPlaybackAndTimelineSync(best.Session);
+            TriggerMediaPropertiesRefresh(best.Session);
+        }
+    }
+
+    private static CandidateSession SelectBestCandidate(List<CandidateSession> candidates)
+    {
+        // Priority 1: Actively playing whitelisted sessions
+        var playing = candidates.Where(c => c.IsPlaying).ToList();
+        if (playing.Count > 0)
+        {
+            // If multiple players are playing simultaneously, prefer currently bound active session,
+            // then system CurrentSession, then first playing session.
+            return playing.FirstOrDefault(c => c.IsBound)
+                ?? playing.FirstOrDefault(c => c.IsSystemCurrent)
+                ?? playing[0];
+        }
+
+        // Priority 2: All whitelisted sessions are paused/stopped -> keep bound or last active session
+        var retained = candidates.FirstOrDefault(c => c.IsBound)
+                    ?? candidates.FirstOrDefault(c => c.IsLastActive);
+        if (retained is not null)
+        {
+            return retained;
+        }
+
+        // Priority 3: First whitelisted session with known track info (preferring system CurrentSession & Paused)
+        var withTitle = candidates.Where(c => c.HasKnownTitle).ToList();
+        if (withTitle.Count > 0)
+        {
+            return withTitle.FirstOrDefault(c => c.IsSystemCurrent)
+                ?? withTitle.FirstOrDefault(c => c.Status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused)
+                ?? withTitle[0];
+        }
+
+        // Priority 4: System CurrentSession, then Paused, then first whitelisted session
+        return candidates.FirstOrDefault(c => c.IsSystemCurrent)
+            ?? candidates.FirstOrDefault(c => c.Status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused)
+            ?? candidates[0];
+    }
+
+    private void DetachAndClear()
+    {
+        lock (_sessionLock)
+        {
+            if (_disposed) return;
+            DetachSessionLocked();
+        }
+        ClearCachedState();
     }
 
     private void DetachSessionLocked()
@@ -294,6 +561,11 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
         lock (_stateLock)
         {
             _hasSession = false;
+            _activeSourceId = Id;
+            _activeDisplayName = "";
+            _activeProcessNames = Array.Empty<string>();
+            _activeAumid = "";
+            _activeIsBrowser = false;
             _title = "";
             _artist = "";
             _album = "";
@@ -312,9 +584,174 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
         }
     }
 
+    /// <summary>
+    /// Returns a fast, read-only snapshot of all active Windows SMTC sessions for diagnostics in Settings UI.
+    /// </summary>
+    public IReadOnlyList<SmtcSessionSnapshot> GetDetectedSessionsSnapshot()
+    {
+        if (_disposed) return Array.Empty<SmtcSessionSnapshot>();
+
+        GlobalSystemMediaTransportControlsSessionManager? mgr;
+        lock (_sessionLock) { mgr = _manager; }
+        if (mgr is null) return Array.Empty<SmtcSessionSnapshot>();
+
+        bool allowBrowser = GetAllowBrowserSmtc();
+        string activeAumid;
+        string activeTitle;
+        lock (_stateLock)
+        {
+            activeAumid = _activeAumid;
+            activeTitle = _title;
+        }
+
+        var result = new List<SmtcSessionSnapshot>();
+        try
+        {
+            var sessions = mgr.GetSessions();
+            if (sessions is null) return result;
+
+            foreach (var s in sessions)
+            {
+                if (s is null) continue;
+                string aumid = SafeGetAumid(s);
+                GlobalSystemMediaTransportControlsSessionPlaybackInfo? pb = null;
+                try { pb = s.GetPlaybackInfo(); } catch { }
+
+                string status = pb?.PlaybackStatus.ToString() ?? "Unknown";
+                bool recognized = TryIdentifyPlayer(
+                    aumid,
+                    allowBrowser,
+                    pb?.PlaybackType,
+                    out string sourceId,
+                    out string displayName,
+                    out _,
+                    out _);
+
+                string title = "";
+                if (!string.IsNullOrEmpty(aumid) &&
+                    string.Equals(aumid, activeAumid, StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrEmpty(activeTitle))
+                {
+                    title = activeTitle;
+                }
+                else if (!string.IsNullOrEmpty(aumid) && _knownSessionTitles.TryGetValue(aumid, out string? cached))
+                {
+                    title = cached;
+                }
+
+                result.Add(new SmtcSessionSnapshot(
+                    Aumid: aumid,
+                    Status: status,
+                    Title: title,
+                    IsRecognized: recognized,
+                    SourceId: recognized ? sourceId : "",
+                    DisplayName: recognized ? displayName : ""));
+            }
+        }
+        catch { }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Asynchronous version of GetDetectedSessionsSnapshot() that also probes uncached session titles
+    /// with a short timeout so the Settings diagnostic drawer displays fresh track titles.
+    /// </summary>
+    public async Task<IReadOnlyList<SmtcSessionSnapshot>> GetDetectedSessionsSnapshotAsync(CancellationToken ct = default)
+    {
+        if (_disposed) return Array.Empty<SmtcSessionSnapshot>();
+
+        GlobalSystemMediaTransportControlsSessionManager? mgr;
+        lock (_sessionLock) { mgr = _manager; }
+        if (mgr is null) return Array.Empty<SmtcSessionSnapshot>();
+
+        bool allowBrowser = GetAllowBrowserSmtc();
+        var result = new List<SmtcSessionSnapshot>();
+
+        try
+        {
+            var sessions = mgr.GetSessions();
+            if (sessions is null) return result;
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+            foreach (var s in sessions)
+            {
+                if (s is null) continue;
+                string aumid = SafeGetAumid(s);
+                GlobalSystemMediaTransportControlsSessionPlaybackInfo? pb = null;
+                try { pb = s.GetPlaybackInfo(); } catch { }
+
+                string status = pb?.PlaybackStatus.ToString() ?? "Unknown";
+                bool recognized = TryIdentifyPlayer(
+                    aumid,
+                    allowBrowser,
+                    pb?.PlaybackType,
+                    out string sourceId,
+                    out string displayName,
+                    out _,
+                    out _);
+
+                string title = "";
+                try
+                {
+                    var (ok, props) = await WaitWithTimeoutAsync(
+                        s.TryGetMediaPropertiesAsync().AsTask(),
+                        250,
+                        linkedCts.Token).ConfigureAwait(false);
+                    if (ok && props is not null)
+                    {
+                        var (normTitle, normArtist, _) = NormalizeSmtcMetadata(props.Title, props.Artist, props.AlbumTitle);
+                        title = string.IsNullOrEmpty(normArtist) ? normTitle : $"{normTitle} - {normArtist}";
+                        if (!string.IsNullOrEmpty(aumid))
+                        {
+                            _knownSessionTitles[aumid] = normTitle;
+                        }
+                    }
+                }
+                catch { }
+
+                if (string.IsNullOrEmpty(title) &&
+                    !string.IsNullOrEmpty(aumid) &&
+                    _knownSessionTitles.TryGetValue(aumid, out string? cached))
+                {
+                    title = cached;
+                }
+
+                result.Add(new SmtcSessionSnapshot(
+                    Aumid: aumid,
+                    Status: status,
+                    Title: title,
+                    IsRecognized: recognized,
+                    SourceId: recognized ? sourceId : "",
+                    DisplayName: recognized ? displayName : ""));
+            }
+        }
+        catch { }
+
+        return result;
+    }
+
     private void OnPlaybackInfoChanged(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args)
     {
         if (_disposed) return;
+
+        // If a browser session transitioned to Video playback, immediately drop it via RefreshSessionBinding
+        bool isBrowser;
+        lock (_stateLock) { isBrowser = _activeIsBrowser; }
+        if (isBrowser)
+        {
+            try
+            {
+                var pb = sender.GetPlaybackInfo();
+                if (pb?.PlaybackType == MediaPlaybackType.Video)
+                {
+                    RefreshSessionBinding();
+                    return;
+                }
+            }
+            catch { }
+        }
+
         ReadPlaybackAndTimelineSync(sender);
     }
 
@@ -349,6 +786,10 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                 {
                     _hasSession = true;
                     _isPaused = isPaused;
+                    if (!isPaused && !string.IsNullOrEmpty(_activeAumid))
+                    {
+                        _lastActiveAumid = _activeAumid;
+                    }
                     _canPlayPause = canPlayPause;
                     _canPrevious = canPrevious;
                     _canNext = canNext;
@@ -369,8 +810,10 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             if (tl is null) return;
 
             double posMs = Math.Max(0.0, tl.Position.TotalMilliseconds);
-            int endMs = tl.EndTime.TotalMilliseconds > 0
-                ? (int)Math.Min(int.MaxValue, Math.Round(tl.EndTime.TotalMilliseconds))
+            double endMsRaw = tl.EndTime.TotalMilliseconds;
+            bool hasValidTimeline = endMsRaw > 1000.0 || posMs > 0.0;
+            int endMs = endMsRaw > 1000.0
+                ? (int)Math.Min(int.MaxValue, Math.Round(endMsRaw))
                 : 0;
             DateTimeOffset updatedUtc = tl.LastUpdatedTime.Year >= 2000
                 ? tl.LastUpdatedTime.ToUniversalTime()
@@ -381,17 +824,17 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                 _hasSession = true;
                 if (Environment.TickCount64 < _seekGuardUntilTickMs)
                 {
-                    if (endMs > 0 && _timelineEndMs <= 0)
+                    if (endMs > 1000 && _timelineEndMs <= 1000)
                     {
                         _timelineEndMs = endMs;
                     }
                     return;
                 }
 
-                _timelineBasePosMs = posMs;
+                _timelineBasePosMs = hasValidTimeline ? posMs : 0;
                 _timelineEndMs = endMs;
                 _timelineLastUpdatedUtc = updatedUtc;
-                _hasTimeline = endMs > 0 || posMs > 0;
+                _hasTimeline = hasValidTimeline;
             }
         }
         catch { }
@@ -418,9 +861,42 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             // Drop stale out-of-order async completion
             if (seq != Volatile.Read(ref _mediaRefreshSeq)) return;
 
-            string title = (props.Title ?? "").Trim();
-            string artist = (props.Artist ?? "").Trim();
-            string album = (props.AlbumTitle ?? "").Trim();
+            bool isVideoPlayback = props.PlaybackType == MediaPlaybackType.Video;
+            string sessionAumid = SafeGetAumid(session);
+
+            bool activeIsBrowser;
+            lock (_stateLock) { activeIsBrowser = _activeIsBrowser; }
+
+            // Strictly block video playback inside browser sessions (e.g. Bilibili / Douyin / YouTube video)
+            if (activeIsBrowser && isVideoPlayback)
+            {
+                if (!string.IsNullOrEmpty(sessionAumid))
+                {
+                    _knownSessionTitles[sessionAumid] = "";
+                }
+                lock (_stateLock)
+                {
+                    if (string.Equals(_activeAumid, sessionAumid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _title = "";
+                        _artist = "";
+                        _album = "";
+                        _localCoverUrl = "";
+                        _trackKey = "";
+                        _hasTimeline = false;
+                        _timelineBasePosMs = 0;
+                        _timelineEndMs = 0;
+                    }
+                }
+                return;
+            }
+
+            var (title, artist, album) = NormalizeSmtcMetadata(props.Title, props.Artist, props.AlbumTitle);
+            if (!string.IsNullOrEmpty(sessionAumid))
+            {
+                _knownSessionTitles[sessionAumid] = title;
+            }
+
             string newKey = $"{title}|{artist}";
 
             string prevKey;
@@ -434,9 +910,8 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             }
 
             bool trackChanged = !string.Equals(newKey, prevKey, StringComparison.Ordinal);
-            bool isVideoPlayback = props.PlaybackType == MediaPlaybackType.Video;
 
-            // Cache SMTC thumbnail on track change or when Spotify refreshes MediaProperties for the same track.
+            // Cache SMTC thumbnail on track change or when player refreshes MediaProperties for the same track.
             // Reject MV/video frames (PlaybackType.Video, non-square aspect ratio, or letterboxed/pillarboxed video frames)
             // so MusicCoordinator gracefully falls back to 1:1 HD album covers from domestic metadata sources.
             string? localCoverUrl = trackChanged ? null : existingCover;
@@ -461,6 +936,7 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             bool? freshCanSeek = null;
             double? freshPosMs = null;
             int freshEndMs = 0;
+            bool freshHasTimeline = false;
             DateTimeOffset freshUpdatedUtc = default;
 
             try
@@ -480,9 +956,12 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                 var tl = session.GetTimelineProperties();
                 if (tl is not null)
                 {
-                    freshPosMs = Math.Max(0.0, tl.Position.TotalMilliseconds);
-                    freshEndMs = tl.EndTime.TotalMilliseconds > 0
-                        ? (int)Math.Min(int.MaxValue, Math.Round(tl.EndTime.TotalMilliseconds))
+                    double posMs = Math.Max(0.0, tl.Position.TotalMilliseconds);
+                    double endMsRaw = tl.EndTime.TotalMilliseconds;
+                    freshHasTimeline = endMsRaw > 1000.0 || posMs > 0.0;
+                    freshPosMs = posMs;
+                    freshEndMs = endMsRaw > 1000.0
+                        ? (int)Math.Min(int.MaxValue, Math.Round(endMsRaw))
                         : 0;
                     freshUpdatedUtc = tl.LastUpdatedTime.Year >= 2000
                         ? tl.LastUpdatedTime.ToUniversalTime()
@@ -493,6 +972,14 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
 
             lock (_stateLock)
             {
+                // Ensure the bound session did not switch away while awaiting WinRT async properties
+                if (!string.IsNullOrEmpty(sessionAumid) &&
+                    !string.IsNullOrEmpty(_activeAumid) &&
+                    !string.Equals(sessionAumid, _activeAumid, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
                 _hasSession = true;
                 _title = title;
                 _artist = artist;
@@ -533,7 +1020,7 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                 {
                     if (!trackChanged && Environment.TickCount64 < _seekGuardUntilTickMs)
                     {
-                        if (freshEndMs > 0 && _timelineEndMs <= 0)
+                        if (freshEndMs > 1000 && _timelineEndMs <= 1000)
                         {
                             _timelineEndMs = freshEndMs;
                         }
@@ -557,10 +1044,10 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                         }
                         else
                         {
-                            _timelineBasePosMs = freshPosMs.Value;
+                            _timelineBasePosMs = freshHasTimeline ? freshPosMs.Value : 0;
                             _timelineEndMs = freshEndMs;
                             _timelineLastUpdatedUtc = freshUpdatedUtc;
-                            _hasTimeline = freshEndMs > 0 || freshPosMs.Value > 0;
+                            _hasTimeline = freshHasTimeline;
                         }
                     }
                 }
@@ -573,6 +1060,234 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             }
         }
         catch { }
+    }
+
+    /// <summary>
+    /// Cleans messy SMTC metadata reported by domestic and international music clients:
+    /// 1) Strips control/invisible format characters and trims surrounding whitespace.
+    /// 2) Splits "Title - Artist" when Artist is empty (common in QQ Music / NetEase).
+    /// 3) Strips Apple Music's "Artist — Album" em-dash suffix from Artist (and backfills Album if empty).
+    /// </summary>
+    internal static (string Title, string Artist, string Album) NormalizeSmtcMetadata(
+        string? rawTitle,
+        string? rawArtist,
+        string? rawAlbum)
+    {
+        string title = CleanMetadataField(rawTitle);
+        string artist = CleanMetadataField(rawArtist);
+        string album = CleanMetadataField(rawAlbum);
+
+        if (string.IsNullOrEmpty(artist) && !string.IsNullOrEmpty(title))
+        {
+            int sepIdx = title.LastIndexOf(" - ", StringComparison.Ordinal);
+            if (sepIdx > 0 && sepIdx + 3 < title.Length)
+            {
+                string left = title[..sepIdx].Trim();
+                string right = title[(sepIdx + 3)..].Trim();
+                if (!string.IsNullOrEmpty(left) && !string.IsNullOrEmpty(right))
+                {
+                    title = left;
+                    artist = right;
+                }
+            }
+        }
+
+        if (!string.IsNullOrEmpty(artist))
+        {
+            int emDashIdx = artist.IndexOf(" — ", StringComparison.Ordinal);
+            if (emDashIdx > 0 && emDashIdx + 3 < artist.Length)
+            {
+                string left = artist[..emDashIdx].Trim();
+                string right = artist[(emDashIdx + 3)..].Trim();
+                if (!string.IsNullOrEmpty(left) &&
+                    !string.IsNullOrEmpty(right) &&
+                    (string.IsNullOrEmpty(album) || string.Equals(right, album, StringComparison.OrdinalIgnoreCase)))
+                {
+                    artist = left;
+                    if (string.IsNullOrEmpty(album))
+                    {
+                        album = right;
+                    }
+                }
+            }
+        }
+
+        return (title, artist, album);
+    }
+
+    private static string CleanMetadataField(string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+
+        var sb = new StringBuilder(value.Length);
+        bool prevWasSpace = false;
+        foreach (char ch in value)
+        {
+            if (ch is '\r' or '\n' or '\t')
+            {
+                if (!prevWasSpace && sb.Length > 0)
+                {
+                    sb.Append(' ');
+                    prevWasSpace = true;
+                }
+                continue;
+            }
+
+            if (char.IsControl(ch) ||
+                ch is '\u200B' or '\u200C' or '\u200D' or '\u200E' or '\u200F' or '\uFEFF')
+            {
+                continue;
+            }
+
+            if (ch == ' ')
+            {
+                if (!prevWasSpace && sb.Length > 0)
+                {
+                    sb.Append(' ');
+                    prevWasSpace = true;
+                }
+                continue;
+            }
+
+            sb.Append(ch);
+            prevWasSpace = false;
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    /// <summary>
+    /// Identifies mainstream desktop music players by SMTC SourceAppUserModelId (AUMID).
+    /// </summary>
+    internal static bool TryIdentifyPlayer(
+        string? aumid,
+        out string sourceId,
+        out string displayName,
+        out string[] processNames)
+    {
+        return TryIdentifyPlayer(
+            aumid,
+            allowBrowserSmtc: false,
+            playbackType: null,
+            out sourceId,
+            out displayName,
+            out processNames,
+            out _);
+    }
+
+    /// <summary>
+    /// Identifies mainstream desktop music players and (optionally, when allowBrowserSmtc is enabled
+    /// and playbackType is not Video) browser music sessions, while blocking communication &amp; video apps.
+    /// </summary>
+    internal static bool TryIdentifyPlayer(
+        string? aumid,
+        bool allowBrowserSmtc,
+        MediaPlaybackType? playbackType,
+        out string sourceId,
+        out string displayName,
+        out string[] processNames,
+        out bool isBrowser)
+    {
+        sourceId = "";
+        displayName = "";
+        processNames = Array.Empty<string>();
+        isBrowser = false;
+
+        if (string.IsNullOrWhiteSpace(aumid)) return false;
+        string trimmed = aumid.Trim();
+
+        // 1. Native desktop music players (always checked first so qqmusic / douyinmusic match cleanly)
+        foreach (var rule in NativeMusicRules)
+        {
+            if (MatchesRule(trimmed, rule))
+            {
+                sourceId = rule.SourceId;
+                displayName = rule.DisplayName;
+                processNames = rule.ProcessNames;
+                isBrowser = false;
+                return true;
+            }
+        }
+
+        // 2. Explicitly exclude communication & pure video software
+        foreach (string excluded in ExcludedNonMusicKeywords)
+        {
+            if (trimmed.Contains(excluded, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        // 3. Optional browser music sessions (strictly exclude Video sessions)
+        if (!allowBrowserSmtc || playbackType == MediaPlaybackType.Video)
+        {
+            return false;
+        }
+
+        foreach (var rule in BrowserRules)
+        {
+            if (MatchesRule(trimmed, rule))
+            {
+                sourceId = rule.SourceId;
+                displayName = rule.DisplayName;
+                processNames = rule.ProcessNames;
+                isBrowser = true;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesRule(string aumid, PlayerRule rule)
+    {
+        foreach (string kw in rule.Keywords)
+        {
+            if (rule.UseTokenMatch && kw.Length <= 4)
+            {
+                if (ContainsAsciiToken(aumid, kw))
+                {
+                    return true;
+                }
+            }
+            else if (aumid.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool ContainsAsciiToken(string text, string token)
+    {
+        int startIndex = 0;
+        while (startIndex <= text.Length - token.Length)
+        {
+            int idx = text.IndexOf(token, startIndex, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return false;
+
+            bool leftBoundary = idx == 0 || !char.IsLetter(text[idx - 1]);
+            int afterIdx = idx + token.Length;
+            bool rightBoundary = afterIdx >= text.Length || !char.IsLetter(text[afterIdx]);
+            if (leftBoundary && rightBoundary)
+            {
+                return true;
+            }
+            startIndex = idx + 1;
+        }
+        return false;
+    }
+
+    private static string SafeGetAumid(GlobalSystemMediaTransportControlsSession session)
+    {
+        try
+        {
+            return session.SourceAppUserModelId ?? "";
+        }
+        catch
+        {
+            return "";
+        }
     }
 
     private async Task<string?> TryCacheThumbnailAsync(IRandomAccessStreamReference thumbRef, CancellationToken ct)
@@ -657,7 +1372,7 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
     }
 
     /// <summary>
-    /// Validates that an SMTC thumbnail looks like a 1:1 static album cover rather than a Spotify MV / Canvas video frame:
+    /// Validates that an SMTC thumbnail looks like a 1:1 static album cover rather than an MV / Canvas video frame:
     /// rejects tiny images, non-square aspect ratios (&gt;12% difference, e.g. 16:9 / 4:3 / 9:16),
     /// and square thumbnails containing symmetric pure-black letterbox or pillarbox bars around video content.
     /// </summary>
@@ -766,19 +1481,6 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
         return avgLuma >= 18.0 && nonBlackRatio >= 0.40;
     }
 
-    private static bool IsSpotifySession(GlobalSystemMediaTransportControlsSession session)
-    {
-        try
-        {
-            string aumid = session.SourceAppUserModelId ?? "";
-            return aumid.Contains("spotify", StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     private static async Task<(bool Ok, T? Value)> WaitWithTimeoutAsync<T>(
         Task<T> task,
         int timeoutMs,
@@ -797,18 +1499,19 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
     {
         if (_disposed)
         {
-            return new MediaControlCapabilities(false, false, false, false, false, false, Id);
+            return new MediaControlCapabilities(false, false, false, false, false, false, "");
         }
 
         lock (_stateLock)
         {
             if (!_hasSession)
             {
-                return new MediaControlCapabilities(false, false, false, false, false, false, Id);
+                return new MediaControlCapabilities(false, false, false, false, false, false, "");
             }
 
+            string sourceId = string.IsNullOrEmpty(_activeSourceId) ? Id : _activeSourceId;
             bool canControl = _canPlayPause || _canPrevious || _canNext;
-            bool canSeek = _canSeek && _timelineEndMs > 0;
+            bool canSeek = _canSeek && _timelineEndMs > 1000;
             return new MediaControlCapabilities(
                 CanControl: canControl,
                 CanPlayPause: _canPlayPause,
@@ -816,7 +1519,7 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                 CanNext: _canNext,
                 CanSeek: canSeek,
                 CanFocusPlayer: true,
-                ActiveSource: Id);
+                ActiveSource: sourceId);
         }
     }
 
@@ -894,7 +1597,7 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             canSeek = _canSeek;
         }
 
-        if (!canSeek || endMs <= 0) return false;
+        if (!canSeek || endMs <= 1000) return false;
 
         int clampedMs = Math.Clamp(positionMs, 0, endMs);
         long ticks = (long)clampedMs * 10_000L;
@@ -928,36 +1631,54 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
     {
         if (_disposed) return false;
 
+        string[] configuredProcNames;
+        string activeAumid;
+        lock (_stateLock)
+        {
+            if (!_hasSession) return false;
+            configuredProcNames = _activeProcessNames;
+            activeAumid = _activeAumid;
+        }
+
+        var candidateNames = BuildFocusProcessCandidates(configuredProcNames, activeAumid);
+        if (candidateNames.Count == 0) return false;
+
         IntPtr targetHwnd = IntPtr.Zero;
         var pids = new HashSet<uint>();
-        Process[] procs = Array.Empty<Process>();
-        try
+
+        foreach (string procName in candidateNames)
         {
-            procs = Process.GetProcessesByName("Spotify");
-            foreach (var p in procs)
+            Process[] procs = Array.Empty<Process>();
+            try
             {
-                try
+                procs = Process.GetProcessesByName(procName);
+                foreach (var p in procs)
                 {
-                    pids.Add((uint)p.Id);
-                    if (targetHwnd == IntPtr.Zero)
+                    try
                     {
-                        IntPtr h = p.MainWindowHandle;
-                        if (h != IntPtr.Zero && NativeMethods.IsWindow(h))
+                        pids.Add((uint)p.Id);
+                        if (targetHwnd == IntPtr.Zero)
                         {
-                            targetHwnd = h;
+                            IntPtr h = p.MainWindowHandle;
+                            if (h != IntPtr.Zero && NativeMethods.IsWindow(h))
+                            {
+                                targetHwnd = h;
+                            }
                         }
                     }
+                    catch { }
                 }
-                catch { }
             }
-        }
-        catch { }
-        finally
-        {
-            foreach (var p in procs)
+            catch { }
+            finally
             {
-                try { p.Dispose(); } catch { }
+                foreach (var p in procs)
+                {
+                    try { p.Dispose(); } catch { }
+                }
             }
+
+            if (targetHwnd != IntPtr.Zero) break;
         }
 
         if (targetHwnd == IntPtr.Zero && pids.Count > 0)
@@ -1014,6 +1735,49 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
         {
             return false;
         }
+    }
+
+    private static List<string> BuildFocusProcessCandidates(string[] configuredNames, string aumid)
+    {
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddName(string? name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return;
+            string cleaned = name.Trim();
+            if (cleaned.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                cleaned = cleaned[..^4].Trim();
+            }
+            if (!string.IsNullOrEmpty(cleaned) && seen.Add(cleaned))
+            {
+                list.Add(cleaned);
+            }
+        }
+
+        if (configuredNames is not null)
+        {
+            foreach (string n in configuredNames)
+            {
+                AddName(n);
+            }
+        }
+
+        // Fallback: extract .exe base name from AUMID (e.g. "C:\...\QQMusic.exe" or "cloudmusic.exe")
+        if (!string.IsNullOrWhiteSpace(aumid))
+        {
+            int exeIdx = aumid.LastIndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+            if (exeIdx > 0)
+            {
+                string upToExe = aumid[..(exeIdx + 4)];
+                int slashIdx = upToExe.LastIndexOfAny(new[] { '\\', '/', '!' });
+                string fileName = slashIdx >= 0 ? upToExe[(slashIdx + 1)..] : upToExe;
+                AddName(fileName);
+            }
+        }
+
+        return list;
     }
 
     public void Dispose()

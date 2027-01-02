@@ -8,6 +8,11 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>Assets\awadesk.ico</ApplicationIcon>
+    <Version>1.2.0</Version>
+    <AssemblyVersion>1.2.0.0</AssemblyVersion>
+    <FileVersion>1.2.0.0</FileVersion>
+    <Product>AwaDesk</Product>
+    <Description>轻量、高颜值的 Windows 桌面歌词与灵动岛悬浮组件平台</Description>
   </PropertyGroup>
 
   <ItemGroup>

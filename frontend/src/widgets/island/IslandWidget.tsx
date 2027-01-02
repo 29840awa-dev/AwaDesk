@@ -3,16 +3,19 @@ import {
   Disc3,
   ExternalLink,
   Headphones,
+  Lock,
   Music2,
   Pause,
   Play,
   Settings,
   SkipBack,
   SkipForward,
+  Unlock,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { ipcClient } from '../../bridge/ipc';
+import { getPlayerDisplayName } from '../../bridge/playerMeta';
 import type {
   AppConfig,
   AudioSensorPayload,
@@ -77,10 +80,7 @@ function getBatteryDotColor(percent: number): string {
 }
 
 function getSourceDisplayName(source: string): string {
-  const norm = (source || '').trim().toLowerCase();
-  if (norm === 'spotify') return 'Spotify';
-  if (norm === 'kuwo') return '酷我音乐';
-  return norm ? source : '播放器';
+  return getPlayerDisplayName(source, '播放器');
 }
 
 export const IslandWidget: React.FC = () => {
@@ -88,6 +88,7 @@ export const IslandWidget: React.FC = () => {
   const [altInteractive, setAltInteractive] = useState(false);
   const [hoverExpanded, setHoverExpanded] = useState(false);
   const [forceHidden, setForceHidden] = useState(false);
+  const [isPickingPosition, setIsPickingPosition] = useState(false);
 
   const [track, setTrack] = useState<TrackInfo>({
     hasSong: false,
@@ -147,6 +148,7 @@ export const IslandWidget: React.FC = () => {
   // Interactive seekbar scrubbing & hover preview state
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [isHoveringProgress, setIsHoveringProgress] = useState(false);
+  const [isHoveringReadonlyProgress, setIsHoveringReadonlyProgress] = useState(false);
   const scrubbingRef = useRef(false);
   const scrubRatioRef = useRef(0);
   const seekLockUntilPerfRef = useRef(0);
@@ -180,7 +182,14 @@ export const IslandWidget: React.FC = () => {
   const [titleOverflowPx, setTitleOverflowPx] = useState(0);
 
   const islandConfig: IslandConfig = config?.island ?? DEFAULT_ISLAND_CONFIG;
-  const dockStyle = islandConfig.dockStyle === 'notch' ? 'notch' : 'floating';
+  const layoutDensity = islandConfig.layoutDensity === 'compact' ? 'compact' : 'spacious';
+  const isFreeMode = islandConfig.positionMode === 'free';
+  const dockStyle =
+    isFreeMode || isPickingPosition
+      ? 'floating'
+      : islandConfig.dockStyle === 'notch'
+      ? 'notch'
+      : 'floating';
   const showMediaControls = islandConfig.showMediaControls !== false;
 
   const {
@@ -290,6 +299,7 @@ export const IslandWidget: React.FC = () => {
     const unsubHover = ipcClient.subscribe('island:hover', (payload) => {
       setHoverExpanded(Boolean(payload?.expanded));
       setForceHidden(Boolean(payload?.forceHidden));
+      setIsPickingPosition(Boolean(payload?.picking));
     });
     const unsubCaps = ipcClient.subscribe('music:capabilities', (caps) => {
       setCapabilities(caps);
@@ -467,6 +477,14 @@ export const IslandWidget: React.FC = () => {
 
   const isSeekable =
     capabilities.canSeek && track.hasSong && durationMs > 0 && !altInteractive;
+  const showReadonlySeekHint =
+    track.hasSong && !isSeekable && !altInteractive;
+
+  useEffect(() => {
+    if (forceHidden || visualState !== 'expanded' || !showReadonlySeekHint) {
+      setIsHoveringReadonlyProgress(false);
+    }
+  }, [forceHidden, visualState, showReadonlySeekHint]);
 
   // Release pointer capture safety net if forced hidden or collapsed mid-drag
   useEffect(() => {
@@ -524,11 +542,11 @@ export const IslandWidget: React.FC = () => {
     };
   }, [track.hasSong, track.coverUrl]);
 
-  // Report target-state hitbox immediately on mount, state/dockStyle/showMediaControls changes, and resize
-  const targetDims = getIslandTargetDimensions(visualState, showMediaControls);
+  // Report target-state hitbox immediately on mount, state/dockStyle/showMediaControls/layoutDensity changes, and resize
+  const targetDims = getIslandTargetDimensions(visualState, showMediaControls, layoutDensity);
   const reportTargetHitbox = useCallback(() => {
-    const viewportWidth = window.innerWidth || 620;
-    const viewportHeight = window.innerHeight || 236;
+    const viewportWidth = window.innerWidth || 760;
+    const viewportHeight = window.innerHeight || 300;
     const x = Math.max(0, Math.round((viewportWidth - targetDims.width) / 2));
     const y = dockStyle === 'floating' ? 8 : 0;
 
@@ -571,7 +589,7 @@ export const IslandWidget: React.FC = () => {
     measure();
     const raf = requestAnimationFrame(measure);
     return () => cancelAnimationFrame(raf);
-  }, [visualState, track.title, track.hasSong]);
+  }, [visualState, track.title, track.hasSong, layoutDensity]);
 
   // Strictly gated 60 FPS progress bar rAF:
   // ONLY runs when expanded && track.hasSong && !isPaused. Completely stopped in every other state.
@@ -652,13 +670,19 @@ export const IslandWidget: React.FC = () => {
   };
 
   const handleProgressPointerEnter = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isSeekable) return;
-    setIsHoveringProgress(true);
-    const ratio = computeProgressRatio(e.currentTarget, e.clientX);
-    updateSeekTooltipDom(ratio);
+    if (isSeekable) {
+      setIsHoveringProgress(true);
+      const ratio = computeProgressRatio(e.currentTarget, e.clientX);
+      updateSeekTooltipDom(ratio);
+      return;
+    }
+    if (showReadonlySeekHint) {
+      setIsHoveringReadonlyProgress(true);
+    }
   };
 
   const handleProgressPointerLeave = () => {
+    setIsHoveringReadonlyProgress(false);
     if (scrubbingRef.current) return;
     setIsHoveringProgress(false);
   };
@@ -843,6 +867,15 @@ export const IslandWidget: React.FC = () => {
     ipcClient.send('media:focusPlayer');
   };
 
+  const lyricVisible = config?.widgets?.lyric?.visible !== false;
+  const lyricLocked = config?.widgets?.lyric?.locked !== false;
+
+  const handleToggleLyricLock = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (altInteractive) return;
+    ipcClient.send('window:setLocked', { widgetId: 'lyric', locked: !lyricLocked });
+  };
+
   const handleOpenSettings = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (altInteractive) return;
@@ -886,7 +919,9 @@ export const IslandWidget: React.FC = () => {
 
   return (
     <div
-      className={`island-viewport dock-${dockStyle}${styleVariantClass}${altInteractive ? ' is-alt-drag' : ''}`}
+      className={`island-viewport dock-${dockStyle} island-density-${layoutDensity}${styleVariantClass}${
+        isFreeMode ? ' is-free-mode' : ''
+      }${altInteractive ? ' is-alt-drag' : ''}`}
       style={rootStyle}
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -1127,7 +1162,7 @@ export const IslandWidget: React.FC = () => {
                           <>
                             <div className="bento-title-text is-idle">等待音乐播放</div>
                             <div className="bento-artist-text">
-                              支持 Spotify / 酷我音乐实时同步
+                              支持网易云 / QQ / Spotify / 酷我等实时同步
                             </div>
                           </>
                         )}
@@ -1253,6 +1288,19 @@ export const IslandWidget: React.FC = () => {
                       00:00
                     </div>
 
+                    {showReadonlySeekHint && (
+                      <div
+                        className={`island-seek-tooltip is-readonly${
+                          isHoveringReadonlyProgress ? ' is-visible' : ''
+                        }`}
+                        aria-hidden="true"
+                      >
+                        {activeSourceId && sourceDisplayName !== '播放器'
+                          ? `${sourceDisplayName}暂不支持系统进度拖拽`
+                          : '当前播放器暂不支持系统进度拖拽'}
+                      </div>
+                    )}
+
                     <div className="bento-progress-block island-progress-track">
                       <div ref={progressFillRef} className="bento-progress-fill" />
                     </div>
@@ -1349,6 +1397,17 @@ export const IslandWidget: React.FC = () => {
                     </div>
 
                     <div className="island-ctrl-right">
+                      {lyricVisible && (
+                        <button
+                          type="button"
+                          className={`island-settings-btn island-lock-btn ${!lyricLocked ? 'is-active' : ''}`}
+                          onClick={handleToggleLyricLock}
+                          title={lyricLocked ? '解锁桌面歌词位置' : '重新锁定桌面歌词'}
+                          aria-label={lyricLocked ? '解锁桌面歌词位置' : '重新锁定桌面歌词'}
+                        >
+                          {lyricLocked ? <Lock size={13.5} /> : <Unlock size={13.5} />}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="island-settings-btn"
@@ -1377,7 +1436,9 @@ export const IslandWidget: React.FC = () => {
         )}
       </div>
 
-      {altInteractive && <div className="island-alt-pill">Alt 水平拖动</div>}
+      {altInteractive && (
+        <div className="island-alt-pill">{isFreeMode ? 'Alt 自由拖动' : 'Alt 水平拖动'}</div>
+      )}
     </div>
   );
 };

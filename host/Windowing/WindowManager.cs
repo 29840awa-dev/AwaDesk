@@ -22,8 +22,8 @@ public sealed record MonitorDisplayInfo(
 
 public sealed class WindowManager : IDisposable
 {
-    private const double IslandLogicalWidth = 620.0;
-    private const double IslandLogicalHeight = 236.0;
+    private const double IslandLogicalWidth = 760.0;
+    private const double IslandLogicalHeight = 300.0;
     private const double IslandCenterSnapPx = 24.0;
 
     private readonly Dispatcher _dispatcher;
@@ -50,9 +50,18 @@ public sealed class WindowManager : IDisposable
     private bool _islandHoverPublished;
     private bool _lastSentIslandExpanded;
     private bool _lastSentIslandForceHidden;
+    private bool _lastSentIslandPicking;
     private long _islandHoverEnterTickMs;
     private long _islandLeaveTickMs;
     private volatile bool _islandPointerCaptured;
+    private bool _islandSuppressExpandUntilLeave;
+    private bool _wasIslandDragging;
+
+    // Native 60Hz drag-out position picker state (from Settings Center)
+    private bool _islandPickingPosition;
+    private Rectangle _islandPickOrigBounds;
+    private bool _islandPickHasOrigBounds;
+    private bool _islandPickLastOutside;
 
     private bool _disposed;
 
@@ -139,9 +148,14 @@ public sealed class WindowManager : IDisposable
 
             if (desc.IsDynamicIsland)
             {
+                bool isFreePos = string.Equals(config.Island.PositionMode, "free", StringComparison.OrdinalIgnoreCase);
                 if (_windows.TryGetValue(id, out var existingIsland))
                 {
-                    existingIsland.ApplyBounds(ComputeIslandBounds(config.Island, existingIsland.Hwnd));
+                    existingIsland.IsIslandFreePosition = isFreePos;
+                    if (!_islandPickingPosition)
+                    {
+                        existingIsland.ApplyBounds(ComputeIslandBounds(config.Island, existingIsland.Hwnd));
+                    }
                 }
                 else
                 {
@@ -160,7 +174,10 @@ public sealed class WindowManager : IDisposable
                         HideWithTopCards = true
                     };
 
-                    var win = new WidgetWindow(desc, effectiveCfg, _ipc, _wwwrootPath, _cacheRootPath);
+                    var win = new WidgetWindow(desc, effectiveCfg, _ipc, _wwwrootPath, _cacheRootPath)
+                    {
+                        IsIslandFreePosition = isFreePos
+                    };
                     win.BoundsMoved += OnWidgetMoved;
                     _windows[id] = win;
                     _ipc.RegisterTarget(win);
@@ -221,6 +238,217 @@ public sealed class WindowManager : IDisposable
         _islandPointerCaptured = active;
     }
 
+    public void SetIslandHorizontalPreset(string preset)
+    {
+        if (_disposed) return;
+
+        var cfg = _configStore.Current;
+        var screen = ResolveTargetScreen(cfg.Island.MonitorDeviceName);
+        Rectangle sb = screen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+
+        int winW = _windows.TryGetValue("island", out var win) && !win.IsDisposed
+            ? win.Width
+            : ComputeIslandBounds(cfg.Island, IntPtr.Zero).Width;
+
+        double centerLeft = sb.Left + (sb.Width - winW) / 2.0;
+        double minOffset = sb.Left - centerLeft;
+        double maxOffset = Math.Max(sb.Left, sb.Right - winW) - centerLeft;
+
+        string norm = (preset ?? "center").Trim().ToLowerInvariant();
+        double rawOffset = norm switch
+        {
+            "left" => -sb.Width * 0.25,
+            "right" => sb.Width * 0.25,
+            _ => 0.0
+        };
+        double clampedOffset = norm == "center"
+            ? 0.0
+            : Math.Round(Math.Clamp(rawOffset, minOffset, maxOffset));
+
+        _configStore.Update(c =>
+        {
+            c.Island.PositionMode = "top";
+            c.Island.HorizontalOffsetPx = clampedOffset;
+        });
+    }
+
+    public void StartIslandPositionPick()
+    {
+        if (_disposed) return;
+        if (!_dispatcher.CheckAccess())
+        {
+            _dispatcher.BeginInvoke(StartIslandPositionPick);
+            return;
+        }
+
+        if (_windows.TryGetValue("island", out var islandWin) && !islandWin.IsDisposed)
+        {
+            _islandPickOrigBounds = islandWin.Bounds;
+            _islandPickHasOrigBounds = true;
+        }
+        else
+        {
+            _islandPickHasOrigBounds = false;
+        }
+
+        _islandPickingPosition = true;
+        _islandPickLastOutside = false;
+
+        // Force collapse during position pick
+        _islandExpanded = false;
+        _islandHoverEnterTickMs = 0;
+        _islandLeaveTickMs = 0;
+        _islandPointerCaptured = false;
+        PublishIslandHoverIfChanged(expanded: false, forceHidden: false);
+
+        SendIslandPickState(active: true, outside: false);
+    }
+
+    private void CancelIslandPositionPick(bool notifySettings = true)
+    {
+        if (!_islandPickingPosition) return;
+        _islandPickingPosition = false;
+        _islandPickLastOutside = false;
+        _islandSuppressExpandUntilLeave = true;
+
+        if (_islandPickHasOrigBounds &&
+            _windows.TryGetValue("island", out var islandWin) &&
+            !islandWin.IsDisposed)
+        {
+            islandWin.ApplyBounds(_islandPickOrigBounds);
+        }
+
+        if (notifySettings)
+        {
+            SendIslandPickState(active: false, outside: false, cancelled: true);
+        }
+    }
+
+    private void SendIslandPickState(bool active, bool outside, bool? placed = null, bool? cancelled = null)
+    {
+        _ipc.SendTo(SettingsWindow.TargetId, "settings:islandPickState", new
+        {
+            active,
+            outside,
+            placed,
+            cancelled
+        });
+    }
+
+    private static Rectangle ComputeIslandPickBounds(NativeMethods.POINT pt, IntPtr islandHwnd)
+    {
+        var screen = Wf.Screen.FromPoint(new Point(pt.X, pt.Y))
+                     ?? Wf.Screen.PrimaryScreen
+                     ?? Wf.Screen.AllScreens.FirstOrDefault();
+        Rectangle sb = screen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+
+        uint dpi = 0;
+        try
+        {
+            if (islandHwnd != IntPtr.Zero)
+            {
+                dpi = NativeMethods.GetDpiForWindow(islandHwnd);
+            }
+            if (dpi == 0)
+            {
+                dpi = NativeMethods.GetDpiForSystem();
+            }
+        }
+        catch { }
+
+        double scale = dpi > 0 ? Math.Clamp(dpi / 96.0, 1.0, 4.0) : 1.0;
+        int winW = Math.Clamp((int)Math.Round(IslandLogicalWidth * scale), 60, Math.Max(60, sb.Width));
+        int winH = Math.Clamp((int)Math.Round(IslandLogicalHeight * scale), 40, Math.Max(40, sb.Height));
+
+        int maxLeft = Math.Max(sb.Left, sb.Right - winW);
+        int maxTop = Math.Max(sb.Top, sb.Bottom - winH);
+        int rawX = pt.X - winW / 2;
+        int rawY = pt.Y - (int)Math.Round(22.0 * scale);
+        int x = Math.Clamp(rawX, sb.Left, maxLeft);
+        int y = Math.Clamp(rawY, sb.Top, maxTop);
+        return new Rectangle(x, y, winW, winH);
+    }
+
+    private void TickIslandPositionPick(bool hasCursor, NativeMethods.POINT pt, bool leftDown)
+    {
+        bool escDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE) & 0x8000) != 0;
+        if (escDown)
+        {
+            CancelIslandPositionPick(notifySettings: true);
+            return;
+        }
+
+        if (_settingsWindow is null || _settingsWindow.IsDisposed || !_settingsWindow.IsHandleCreated)
+        {
+            CancelIslandPositionPick(notifySettings: false);
+            return;
+        }
+
+        bool hasSettingsRect = NativeMethods.GetWindowRect(_settingsWindow.Handle, out var settingsRect);
+        bool outside = hasCursor && (!hasSettingsRect ||
+            pt.X < settingsRect.Left || pt.X > settingsRect.Right ||
+            pt.Y < settingsRect.Top || pt.Y > settingsRect.Bottom);
+
+        WidgetWindow? islandWin = _windows.TryGetValue("island", out var w) && !w.IsDisposed ? w : null;
+
+        if (leftDown)
+        {
+            if (outside)
+            {
+                if (islandWin is not null)
+                {
+                    Rectangle previewBounds = ComputeIslandPickBounds(pt, islandWin.Hwnd);
+                    islandWin.ApplyBounds(previewBounds);
+                }
+            }
+            else if (_islandPickHasOrigBounds && islandWin is not null)
+            {
+                islandWin.ApplyBounds(_islandPickOrigBounds);
+            }
+
+            if (outside != _islandPickLastOutside)
+            {
+                _islandPickLastOutside = outside;
+                SendIslandPickState(active: true, outside: outside);
+            }
+            return;
+        }
+
+        // Left button released: commit if outside Settings window, cancel if inside
+        _islandPickingPosition = false;
+        _islandPickLastOutside = false;
+        _islandSuppressExpandUntilLeave = true;
+
+        if (outside && hasCursor)
+        {
+            Rectangle finalBounds = ComputeIslandPickBounds(pt, islandWin?.Hwnd ?? IntPtr.Zero);
+            var dropScreen = Wf.Screen.FromPoint(new Point(pt.X, pt.Y)) ?? Wf.Screen.PrimaryScreen;
+            double anchorX = Math.Round(finalBounds.Left + finalBounds.Width / 2.0);
+            double anchorY = finalBounds.Top;
+
+            _configStore.Update(c =>
+            {
+                c.Island.PositionMode = "free";
+                c.Island.FreeAnchorX = anchorX;
+                c.Island.FreeAnchorY = anchorY;
+                if (dropScreen is not null)
+                {
+                    c.Island.MonitorDeviceName = dropScreen.DeviceName;
+                }
+            });
+
+            SendIslandPickState(active: false, outside: true, placed: true);
+        }
+        else
+        {
+            if (_islandPickHasOrigBounds && islandWin is not null)
+            {
+                islandWin.ApplyBounds(_islandPickOrigBounds);
+            }
+            SendIslandPickState(active: false, outside: false, cancelled: true);
+        }
+    }
+
     public IReadOnlyList<MonitorDisplayInfo> GetMonitorInfos()
     {
         var screens = Wf.Screen.AllScreens;
@@ -262,11 +490,17 @@ public sealed class WindowManager : IDisposable
 
     private void RepositionIslandWindow(AppConfig config)
     {
+        if (_islandPickingPosition) return;
         if (_windows.TryGetValue("island", out var win) && !win.IsDisposed)
         {
             win.ApplyBounds(ComputeIslandBounds(config.Island, win.Hwnd));
         }
     }
+
+    private static bool IsIslandFreeMode(IslandConfig cfg) =>
+        string.Equals(cfg.PositionMode, "free", StringComparison.OrdinalIgnoreCase) &&
+        cfg.FreeAnchorX.HasValue && cfg.FreeAnchorY.HasValue &&
+        double.IsFinite(cfg.FreeAnchorX.Value) && double.IsFinite(cfg.FreeAnchorY.Value);
 
     private static Wf.Screen? ResolveTargetScreen(string? monitorDeviceName)
     {
@@ -290,7 +524,14 @@ public sealed class WindowManager : IDisposable
 
     private static Rectangle ComputeIslandBounds(IslandConfig islandCfg, IntPtr hwnd)
     {
-        var screen = ResolveTargetScreen(islandCfg.MonitorDeviceName);
+        bool isFree = IsIslandFreeMode(islandCfg);
+        Wf.Screen? screen = isFree
+            ? (Wf.Screen.FromPoint(new Point(
+                   (int)Math.Round(islandCfg.FreeAnchorX!.Value),
+                   (int)Math.Round(islandCfg.FreeAnchorY!.Value)))
+               ?? Wf.Screen.PrimaryScreen
+               ?? Wf.Screen.AllScreens.FirstOrDefault())
+            : ResolveTargetScreen(islandCfg.MonitorDeviceName);
         Rectangle screenBounds = screen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
 
         uint dpi = 0;
@@ -311,9 +552,23 @@ public sealed class WindowManager : IDisposable
         int winW = Math.Clamp((int)Math.Round(IslandLogicalWidth * scale), 60, Math.Max(60, screenBounds.Width));
         int winH = Math.Clamp((int)Math.Round(IslandLogicalHeight * scale), 40, Math.Max(40, screenBounds.Height));
 
+        int maxLeft = Math.Max(screenBounds.Left, screenBounds.Right - winW);
+        if (isFree)
+        {
+            int maxTop = Math.Max(screenBounds.Top, screenBounds.Bottom - winH);
+            int freeX = (int)Math.Clamp(
+                Math.Round(islandCfg.FreeAnchorX!.Value - winW / 2.0),
+                screenBounds.Left,
+                maxLeft);
+            int freeY = (int)Math.Clamp(
+                Math.Round(islandCfg.FreeAnchorY!.Value),
+                screenBounds.Top,
+                maxTop);
+            return new Rectangle(freeX, freeY, winW, winH);
+        }
+
         int y = screenBounds.Top;
         double centerLeft = screenBounds.Left + (screenBounds.Width - winW) / 2.0;
-        int maxLeft = Math.Max(screenBounds.Left, screenBounds.Right - winW);
         int x = (int)Math.Clamp(Math.Round(centerLeft + islandCfg.HorizontalOffsetPx), screenBounds.Left, maxLeft);
 
         return new Rectangle(x, y, winW, winH);
@@ -325,9 +580,12 @@ public sealed class WindowManager : IDisposable
         _islandHoverPublished = false;
         _lastSentIslandExpanded = false;
         _lastSentIslandForceHidden = false;
+        _lastSentIslandPicking = false;
         _islandHoverEnterTickMs = 0;
         _islandLeaveTickMs = 0;
         _islandPointerCaptured = false;
+        _islandSuppressExpandUntilLeave = false;
+        _wasIslandDragging = false;
     }
 
     public ScreenRect? TryGetWidgetScreenRect(string widgetId)
@@ -375,6 +633,7 @@ public sealed class WindowManager : IDisposable
             var win = new SettingsWindow(_ipc, _wwwrootPath, _cacheRootPath, appIcon);
             win.FormClosed += (_, _) =>
             {
+                CancelIslandPositionPick(notifySettings: false);
                 _ipc.UnregisterTarget(SettingsWindow.TargetId);
                 if (ReferenceEquals(_settingsWindow, win))
                 {
@@ -419,12 +678,43 @@ public sealed class WindowManager : IDisposable
         if (_descriptors.TryGetValue(widgetId, out var desc) && desc.IsDynamicIsland)
         {
             var cfg = _configStore.Current;
-            var screen = ResolveTargetScreen(cfg.Island.MonitorDeviceName);
-            Rectangle sb = screen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+            bool isFreePos = string.Equals(cfg.Island.PositionMode, "free", StringComparison.OrdinalIgnoreCase);
 
+            var fallbackBounds = ComputeIslandBounds(cfg.Island, IntPtr.Zero);
             int winW = _windows.TryGetValue(widgetId, out var win) && !win.IsDisposed
                 ? win.Width
-                : ComputeIslandBounds(cfg.Island, IntPtr.Zero).Width;
+                : fallbackBounds.Width;
+            int winH = win is not null && !win.IsDisposed
+                ? win.Height
+                : fallbackBounds.Height;
+
+            if (isFreePos)
+            {
+                var targetScreen = Wf.Screen.FromPoint(new Point(
+                                       (int)Math.Round(x + winW / 2.0),
+                                       (int)Math.Round(y)))
+                                   ?? Wf.Screen.PrimaryScreen;
+                Rectangle freeSb = targetScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+                double clampedX = Math.Clamp(x, freeSb.Left, Math.Max(freeSb.Left, freeSb.Right - winW));
+                double clampedY = Math.Clamp(y, freeSb.Top, Math.Max(freeSb.Top, freeSb.Bottom - winH));
+
+                double anchorX = Math.Round(clampedX + winW / 2.0);
+                double anchorY = Math.Round(clampedY);
+
+                _configStore.Update(c =>
+                {
+                    c.Island.FreeAnchorX = anchorX;
+                    c.Island.FreeAnchorY = anchorY;
+                    if (targetScreen is not null)
+                    {
+                        c.Island.MonitorDeviceName = targetScreen.DeviceName;
+                    }
+                });
+                return;
+            }
+
+            var screen = ResolveTargetScreen(cfg.Island.MonitorDeviceName);
+            Rectangle sb = screen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
 
             double centerLeft = sb.Left + (sb.Width - winW) / 2.0;
             double minOffset = sb.Left - centerLeft;
@@ -454,7 +744,18 @@ public sealed class WindowManager : IDisposable
 
     private void OnAnimationTick(object? sender, EventArgs e)
     {
-        if (_disposed || _windows.Count == 0) return;
+        if (_disposed || (_windows.Count == 0 && !_islandPickingPosition)) return;
+
+        bool altHeld = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
+        bool leftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0;
+        bool hasCursor = NativeMethods.GetCursorPos(out var pt);
+
+        if (_islandPickingPosition)
+        {
+            TickIslandPositionPick(hasCursor, pt, leftDown);
+        }
+
+        if (_windows.Count == 0) return;
 
         var cfg = _configStore.Current;
         if (cfg.General.AutoHideOnFullscreen)
@@ -470,10 +771,6 @@ public sealed class WindowManager : IDisposable
         {
             _fullscreenMonitorDevices.Clear();
         }
-
-        bool altHeld = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
-        bool leftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0;
-        bool hasCursor = NativeMethods.GetCursorPos(out var pt);
 
         foreach (var win in _windows.Values)
         {
@@ -528,6 +825,26 @@ public sealed class WindowManager : IDisposable
         bool hasCursor,
         NativeMethods.POINT pt)
     {
+        if (_wasIslandDragging && !win.IsDragging)
+        {
+            _islandSuppressExpandUntilLeave = true;
+        }
+        _wasIslandDragging = win.IsDragging;
+
+        if (_islandPickingPosition)
+        {
+            _islandExpanded = false;
+            _islandHoverEnterTickMs = 0;
+            _islandLeaveTickMs = 0;
+            _islandPointerCaptured = false;
+
+            bool previewVisible = !forceHidden || _islandPickLastOutside;
+            win.SetIslandInteractionState(allowMouseInput: false, forceHidden: !previewVisible, altInteractive: false);
+            PublishIslandHoverIfChanged(expanded: false, forceHidden: !previewVisible, picking: _islandPickLastOutside);
+            win.StepOpacity(previewVisible ? 1.0 : 0.0);
+            return;
+        }
+
         if (forceHidden)
         {
             _islandExpanded = false;
@@ -536,18 +853,40 @@ public sealed class WindowManager : IDisposable
             _islandPointerCaptured = false;
 
             win.SetIslandInteractionState(allowMouseInput: false, forceHidden: true, altInteractive: false);
-            PublishIslandHoverIfChanged(expanded: false, forceHidden: true);
+            PublishIslandHoverIfChanged(expanded: false, forceHidden: true, picking: false);
             win.StepOpacity(0.0);
             return;
         }
 
+        if (altInteractive || win.IsDragging)
+        {
+            _islandExpanded = false;
+            _islandHoverEnterTickMs = 0;
+            _islandLeaveTickMs = 0;
+            _islandPointerCaptured = false;
+
+            win.SetIslandInteractionState(allowMouseInput: true, forceHidden: false, altInteractive: altInteractive);
+            PublishIslandHoverIfChanged(expanded: false, forceHidden: false, picking: false);
+            win.StepOpacity(1.0);
+            return;
+        }
+
+        bool isFreeMode = IsIslandFreeMode(cfg.Island);
         bool pointerInHitbox = false;
+        bool pointerInHitboxX = false;
+        double hitboxTop = 0;
+        int targetScreenTop = 0;
+
         if (hasCursor)
         {
             var rectOpt = win.TryGetScreenRectThreadSafe();
             if (rectOpt.HasValue && rectOpt.Value.Width > 0 && rectOpt.Value.Height > 0)
             {
                 var winRect = rectOpt.Value;
+                targetScreenTop = isFreeMode
+                    ? winRect.Top
+                    : (ResolveTargetScreen(cfg.Island.MonitorDeviceName)?.Bounds.Top ?? winRect.Top);
+
                 var hb = win.GetIslandHitbox();
                 if (hb.ViewportWidth > 0 && hb.ViewportHeight > 0 && hb.Width > 0 && hb.Height > 0)
                 {
@@ -557,7 +896,9 @@ public sealed class WindowManager : IDisposable
                     double top = winRect.Top + hb.Y * scaleY;
                     double right = left + hb.Width * scaleX;
                     double bottom = top + hb.Height * scaleY;
-                    pointerInHitbox = pt.X >= left && pt.X <= right && pt.Y >= top && pt.Y <= bottom;
+                    hitboxTop = top;
+                    pointerInHitboxX = pt.X >= left && pt.X <= right;
+                    pointerInHitbox = pointerInHitboxX && pt.Y >= top && pt.Y <= bottom;
                 }
             }
         }
@@ -570,28 +911,49 @@ public sealed class WindowManager : IDisposable
         if (!_islandExpanded)
         {
             _islandLeaveTickMs = 0;
-            if (pointerInHitbox && !mouseButtonDown && !win.IsDragging)
+            if (_islandSuppressExpandUntilLeave)
             {
-                if (_islandHoverEnterTickMs == 0)
+                if (!pointerInHitbox)
                 {
-                    _islandHoverEnterTickMs = now;
+                    _islandSuppressExpandUntilLeave = false;
                 }
-
-                if (now - _islandHoverEnterTickMs >= cfg.Island.HoverDwellMs)
-                {
-                    _islandExpanded = true;
-                    _islandHoverEnterTickMs = 0;
-                }
+                _islandHoverEnterTickMs = 0;
             }
             else
             {
-                _islandHoverEnterTickMs = 0;
+                bool canTriggerExpand = (!isFreeMode && cfg.Island.TopEdgeTriggerOnly)
+                    ? (pointerInHitboxX && pt.Y >= targetScreenTop && pt.Y <= targetScreenTop + 4)
+                    : pointerInHitbox;
+
+                if (canTriggerExpand && !mouseButtonDown)
+                {
+                    if (_islandHoverEnterTickMs == 0)
+                    {
+                        _islandHoverEnterTickMs = now;
+                    }
+
+                    if (now - _islandHoverEnterTickMs >= cfg.Island.HoverDwellMs)
+                    {
+                        _islandExpanded = true;
+                        _islandHoverEnterTickMs = 0;
+                    }
+                }
+                else
+                {
+                    _islandHoverEnterTickMs = 0;
+                }
             }
         }
         else
         {
             _islandHoverEnterTickMs = 0;
-            if (pointerInHitbox || _islandPointerCaptured || altInteractive || win.IsDragging)
+            // In top-dock floating mode, keep expanded while cursor rests in the narrow top gap directly above the card
+            // (so TopEdgeTriggerOnly expansion at y<=4 does not immediately start collapsing before moving down).
+            bool pointerInTopBridge = !isFreeMode &&
+                                      pointerInHitboxX &&
+                                      pt.Y >= targetScreenTop &&
+                                      pt.Y <= hitboxTop;
+            if (pointerInHitbox || pointerInTopBridge || _islandPointerCaptured)
             {
                 _islandLeaveTickMs = 0;
             }
@@ -612,23 +974,22 @@ public sealed class WindowManager : IDisposable
         }
 
         // Zero-dead-zone click-through:
-        // - Collapsed: always click-through unless Alt-dragging.
-        // - Expanded: interactive ONLY while cursor is inside hitbox, pointer-captured (e.g. volume drag), or Alt-held.
+        // - Collapsed: always click-through unless Alt-dragging (handled above).
+        // - Expanded: interactive ONLY while cursor is inside hitbox or pointer-captured (e.g. volume/seek drag).
         //   Immediately restores click-through the tick cursor leaves hitbox so adjacent browser tabs stay clickable.
-        bool allowMouseInput = _islandExpanded
-            ? (pointerInHitbox || _islandPointerCaptured || altInteractive)
-            : altInteractive;
+        bool allowMouseInput = _islandExpanded && (pointerInHitbox || _islandPointerCaptured);
 
-        win.SetIslandInteractionState(allowMouseInput, forceHidden: false, altInteractive: altInteractive);
-        PublishIslandHoverIfChanged(expanded: _islandExpanded, forceHidden: false);
+        win.SetIslandInteractionState(allowMouseInput, forceHidden: false, altInteractive: false);
+        PublishIslandHoverIfChanged(expanded: _islandExpanded, forceHidden: false, picking: false);
         win.StepOpacity(1.0);
     }
 
-    private void PublishIslandHoverIfChanged(bool expanded, bool forceHidden)
+    private void PublishIslandHoverIfChanged(bool expanded, bool forceHidden, bool picking = false)
     {
         if (_islandHoverPublished &&
             _lastSentIslandExpanded == expanded &&
-            _lastSentIslandForceHidden == forceHidden)
+            _lastSentIslandForceHidden == forceHidden &&
+            _lastSentIslandPicking == picking)
         {
             return;
         }
@@ -636,7 +997,8 @@ public sealed class WindowManager : IDisposable
         _islandHoverPublished = true;
         _lastSentIslandExpanded = expanded;
         _lastSentIslandForceHidden = forceHidden;
-        _ipc.Publish("island:hover", new { expanded, forceHidden }, sticky: true);
+        _lastSentIslandPicking = picking;
+        _ipc.Publish("island:hover", new { expanded, forceHidden, picking }, sticky: true);
     }
 
     private bool IsWindowOnFullscreenMonitor(WidgetWindow win)

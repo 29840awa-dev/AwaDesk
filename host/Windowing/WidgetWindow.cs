@@ -58,7 +58,7 @@ public sealed class WidgetWindow : Form, IIpcTarget
     private int _dragPinnedTop;
     private int _dragPinnedHeight;
     private readonly object _hitboxLock = new();
-    private IslandHitbox _islandHitbox = new(180, 0, 260, 56, 620, 236);
+    private IslandHitbox _islandHitbox = new(250, 0, 260, 56, 760, 300);
     private IntPtr _hwnd;
     private volatile bool _webViewReady;
     private double _currentAlpha = 1.0;
@@ -68,6 +68,8 @@ public sealed class WidgetWindow : Form, IIpcTarget
     public IReadOnlyCollection<string> SubscribedTopics { get; }
     public bool AllowAltDrag { get; }
     public bool IsDynamicIsland { get; }
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool IsIslandFreePosition { get; set; }
     public bool IsWebViewReady => _webViewReady;
     public IntPtr Hwnd => _hwnd;
     public bool IsDragging => _isDragging;
@@ -177,7 +179,7 @@ public sealed class WidgetWindow : Form, IIpcTarget
                 return;
             }
 
-            if (m.Msg == NativeMethods.WM_MOVING && _isDragging && m.LParam != IntPtr.Zero)
+            if (m.Msg == NativeMethods.WM_MOVING && _isDragging && !IsIslandFreePosition && m.LParam != IntPtr.Zero)
             {
                 var rect = Marshal.PtrToStructure<NativeMethods.RECT>(m.LParam);
                 rect.Top = _dragPinnedTop;
@@ -413,7 +415,7 @@ public sealed class WidgetWindow : Form, IIpcTarget
         if (leftButtonDown)
         {
             int nextX = _dragStartWinX + (cursorPt.X - _dragStartCursorX);
-            int nextY = IsDynamicIsland
+            int nextY = (IsDynamicIsland && !IsIslandFreePosition)
                 ? _dragPinnedTop
                 : (_dragStartWinY + (cursorPt.Y - _dragStartCursorY));
 

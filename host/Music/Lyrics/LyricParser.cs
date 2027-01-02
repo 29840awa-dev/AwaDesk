@@ -44,7 +44,7 @@ public static partial class LyricParser
 
     [GeneratedRegex(
         @"^[\s\p{Ps}\p{Pi}【「『（\(\[·•\-—]*(" +
-        @"作\s*词|填\s*词|词|作\s*曲|谱\s*曲|曲|编\s*曲|配\s*器|词\s*曲|原\s*曲|原\s*词|翻\s*译|译\s*词|" +
+        @"作\s*词|填\s*词|词|作\s*曲|谱\s*曲|曲|编\s*曲|配\s*器|词\s*曲|原\s*曲|原\s*词|翻\s*译|译\s*词|译\s*者|" +
         @"联合制作人?|执行制作人?|配唱制作人?|制\s*作\s*人|制\s*作|执\s*行|总\s*监|" +
         @"演\s*唱|主\s*唱|原\s*唱|翻\s*唱|歌\s*手|人\s*声|乐\s*手|" +
         @"和\s*声\s*编\s*写?|和\s*声|和\s*音|伴\s*唱|" +
@@ -661,37 +661,90 @@ public static partial class LyricParser
         return entries;
     }
 
-    private static void AttachTranslations(List<LyricLine> lines, string? translationLrc)
+    private const int AttachToleranceMs = 400;
+
+    private static int[] MatchEntriesOneToOne(
+        IReadOnlyList<LyricLine> lines,
+        IReadOnlyList<(int StartMs, string Text)> entries)
+    {
+        var matchedEntryForLine = new int[lines.Count];
+        Array.Fill(matchedEntryForLine, -1);
+        if (lines.Count == 0 || entries.Count == 0) return matchedEntryForLine;
+
+        var candidates = new List<(int Diff, int LineIdx, int EntryIdx)>(lines.Count * 2);
+        int startEntry = 0;
+
+        for (int i = 0; i < lines.Count; i++)
+        {
+            int targetMs = lines[i].StartMs;
+            if (i > 0 && targetMs < lines[i - 1].StartMs)
+            {
+                startEntry = 0;
+            }
+
+            while (startEntry < entries.Count && entries[startEntry].StartMs < targetMs - AttachToleranceMs)
+            {
+                startEntry++;
+            }
+
+            for (int j = startEntry; j < entries.Count; j++)
+            {
+                int entryMs = entries[j].StartMs;
+                if (entryMs > targetMs + AttachToleranceMs)
+                    break;
+
+                if (IsCreditOrWatermark(entries[j].Text) || IsPunctuationOnly(entries[j].Text))
+                    continue;
+
+                int diff = Math.Abs(entryMs - targetMs);
+                candidates.Add((diff, i, j));
+            }
+        }
+
+        if (candidates.Count == 0) return matchedEntryForLine;
+
+        candidates.Sort((a, b) =>
+        {
+            int cmp = a.Diff.CompareTo(b.Diff);
+            if (cmp != 0) return cmp;
+            cmp = a.LineIdx.CompareTo(b.LineIdx);
+            return cmp != 0 ? cmp : a.EntryIdx.CompareTo(b.EntryIdx);
+        });
+
+        var entryUsed = new bool[entries.Count];
+        foreach (var (_, lineIdx, entryIdx) in candidates)
+        {
+            if (matchedEntryForLine[lineIdx] >= 0 || entryUsed[entryIdx])
+                continue;
+
+            matchedEntryForLine[lineIdx] = entryIdx;
+            entryUsed[entryIdx] = true;
+        }
+
+        return matchedEntryForLine;
+    }
+
+    public static void AttachTranslations(List<LyricLine> lines, string? translationLrc)
     {
         if (lines.Count == 0 || string.IsNullOrWhiteSpace(translationLrc)) return;
 
         var transEntries = ParseLrcRawEntries(translationLrc);
         if (transEntries.Count == 0) return;
 
+        var matched = MatchEntriesOneToOne(lines, transEntries);
         for (int i = 0; i < lines.Count; i++)
         {
-            int targetMs = lines[i].StartMs;
-            int bestDiff = int.MaxValue;
-            string? bestTrans = null;
+            if (!string.IsNullOrWhiteSpace(lines[i].Translation))
+                continue;
 
-            foreach (var t in transEntries)
-            {
-                int diff = Math.Abs(t.StartMs - targetMs);
-                if (diff < bestDiff)
-                {
-                    bestDiff = diff;
-                    bestTrans = t.Text;
-                }
-                else if (t.StartMs > targetMs + 400)
-                {
-                    break;
-                }
-            }
+            int entryIdx = matched[i];
+            if (entryIdx < 0) continue;
 
-            if (bestTrans is not null && bestDiff <= 400 &&
-                !string.Equals(bestTrans, lines[i].Text, StringComparison.OrdinalIgnoreCase))
+            string trans = transEntries[entryIdx].Text;
+            if (!string.IsNullOrWhiteSpace(trans) &&
+                !string.Equals(trans, lines[i].Text, StringComparison.OrdinalIgnoreCase))
             {
-                lines[i] = lines[i] with { Translation = bestTrans };
+                lines[i] = lines[i] with { Translation = trans };
             }
         }
     }
@@ -827,37 +880,51 @@ public static partial class LyricParser
         return NormalizeInlineSpaces(string.Join(" ", nonEmpty));
     }
 
-    private static void AttachRomanizations(List<LyricLine> lines, string? romaContent)
+    public static int CountRomanizationMatches(IReadOnlyList<LyricLine> lines, string? romaContent)
+    {
+        if (lines.Count == 0 || string.IsNullOrWhiteSpace(romaContent)) return 0;
+
+        var romaEntries = ParseRomanizationEntries(romaContent);
+        if (romaEntries.Count == 0) return 0;
+
+        var matched = MatchEntriesOneToOne(lines, romaEntries);
+        int hits = 0;
+        for (int i = 0; i < lines.Count; i++)
+        {
+            int entryIdx = matched[i];
+            if (entryIdx < 0) continue;
+
+            string roma = romaEntries[entryIdx].Text;
+            if (!string.IsNullOrWhiteSpace(roma) &&
+                !string.Equals(roma, lines[i].Text, StringComparison.OrdinalIgnoreCase))
+            {
+                hits++;
+            }
+        }
+        return hits;
+    }
+
+    public static void AttachRomanizations(List<LyricLine> lines, string? romaContent)
     {
         if (lines.Count == 0 || string.IsNullOrWhiteSpace(romaContent)) return;
 
         var romaEntries = ParseRomanizationEntries(romaContent);
         if (romaEntries.Count == 0) return;
 
+        var matched = MatchEntriesOneToOne(lines, romaEntries);
         for (int i = 0; i < lines.Count; i++)
         {
-            int targetMs = lines[i].StartMs;
-            int bestDiff = int.MaxValue;
-            string? bestRoma = null;
+            if (!string.IsNullOrWhiteSpace(lines[i].Romanization))
+                continue;
 
-            foreach (var r in romaEntries)
-            {
-                int diff = Math.Abs(r.StartMs - targetMs);
-                if (diff < bestDiff)
-                {
-                    bestDiff = diff;
-                    bestRoma = r.Text;
-                }
-                else if (r.StartMs > targetMs + 400)
-                {
-                    break;
-                }
-            }
+            int entryIdx = matched[i];
+            if (entryIdx < 0) continue;
 
-            if (bestRoma is not null && bestDiff <= 400 &&
-                !string.Equals(bestRoma, lines[i].Text, StringComparison.OrdinalIgnoreCase))
+            string roma = romaEntries[entryIdx].Text;
+            if (!string.IsNullOrWhiteSpace(roma) &&
+                !string.Equals(roma, lines[i].Text, StringComparison.OrdinalIgnoreCase))
             {
-                lines[i] = lines[i] with { Romanization = bestRoma };
+                lines[i] = lines[i] with { Romanization = roma };
             }
         }
     }
@@ -904,9 +971,22 @@ public static partial class LyricParser
     }
 
     [GeneratedRegex(
-        @"(?:\b(?:live|dj|remix|cover|instrumental|acoustic|unplugged|demo|sped\s*up|slowed|(?:0\.[5-9]|1\.[1-5])x|russian\s*ver(?:sion)?|japanese\s*ver(?:sion)?|korean\s*ver(?:sion)?|chinese\s*ver(?:sion)?|piano\s*ver(?:sion)?|duet\s*ver(?:sion)?|orchestral)\b|伴奏|现场|演唱会|dj版|加速版?|慢速版?|翻唱|消音|纯音乐版|俄语版|日语版|韩语版|钢琴版|纯钢琴|翻弹)",
+        @"(?:\b(?:live|dj|remix|cover|instrumental|acoustic|unplugged|demo|sped\s*up|slowed|(?:0\.[5-9]|1\.[1-5])x|russian\s*ver(?:sion)?|japanese\s*ver(?:sion)?|korean\s*ver(?:sion)?|chinese\s*ver(?:sion)?|english\s*ver(?:sion)?|piano\s*ver(?:sion)?|duet\s*ver(?:sion)?|orchestral)\b|伴奏|现场|演唱会|dj版|加速版?|慢速版?|翻唱|消音|纯音乐版|俄语版|日语版|韩语版|英语版|英文版|钢琴版|纯钢琴|翻弹)",
         RegexOptions.IgnoreCase)]
     private static partial Regex VersionVariantRegex();
+
+    [GeneratedRegex(@"\s+-\s+\S.*$")]
+    private static partial Regex HyphenVersionSuffixRegex();
+
+    public static string StripHyphenVersionSuffix(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return "";
+        string trimmed = title.Trim();
+        var m = HyphenVersionSuffixRegex().Match(trimmed);
+        if (!m.Success) return trimmed;
+        string prefix = trimmed[..m.Index].Trim();
+        return prefix.Length > 0 ? prefix : trimmed;
+    }
 
     [GeneratedRegex(
         @"(?:\b(?:instrumental|off[\s\-]*vocal|karaoke|inst)\b\.?|伴奏|纯音乐版?|无人声)",
@@ -1008,6 +1088,170 @@ public static partial class LyricParser
             (double)reverseMatchedCount / minCount >= 0.50)
         {
             return true;
+        }
+
+        if (AreLatinTextAndRomanizationSameSong(a, b) ||
+            AreLatinTextAndRomanizationSameSong(b, a))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string NormalizeCompactAlnum(string? input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return "";
+        var sb = new StringBuilder(input.Length);
+        foreach (char ch in input)
+        {
+            if (ch >= 'A' && ch <= 'Z')
+            {
+                sb.Append((char)(ch + 32));
+            }
+            else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+            {
+                sb.Append(ch);
+            }
+            else if (ch >= '\u00C0' && ch <= '\u024F')
+            {
+                string decomp = ch.ToString().Normalize(NormalizationForm.FormD);
+                foreach (char dc in decomp)
+                {
+                    if (CharUnicodeInfo.GetUnicodeCategory(dc) != UnicodeCategory.NonSpacingMark &&
+                        char.IsLetterOrDigit(dc))
+                    {
+                        sb.Append(char.ToLowerInvariant(dc));
+                    }
+                }
+            }
+            else if (char.IsLetterOrDigit(ch))
+            {
+                sb.Append(char.ToLowerInvariant(ch));
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static bool IsPredominantlyLatin(IReadOnlyList<LyricLine> lines)
+    {
+        int latinLetters = 0;
+        int totalLetters = 0;
+        foreach (var line in lines)
+        {
+            string t = line.Text;
+            for (int i = 0; i < t.Length; i++)
+            {
+                char c = t[i];
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '\u00C0' && c <= '\u024F'))
+                {
+                    latinLetters++;
+                    totalLetters++;
+                }
+                else if (char.IsLetter(c))
+                {
+                    totalLetters++;
+                }
+            }
+        }
+        return totalLetters >= 20 && (double)latinLetters / totalLetters >= 0.80;
+    }
+
+    private static HashSet<string> BuildNgrams(string text, int n)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        if (text.Length < n) return set;
+        for (int i = 0; i <= text.Length - n; i++)
+        {
+            set.Add(text.Substring(i, n));
+        }
+        return set;
+    }
+
+    private static bool AreLatinTextAndRomanizationSameSong(
+        IReadOnlyList<LyricLine> latinSide,
+        IReadOnlyList<LyricLine> romaSide)
+    {
+        if (!IsPredominantlyLatin(latinSide))
+            return false;
+
+        var latinLines = new List<string>(latinSide.Count);
+        foreach (var line in latinSide)
+        {
+            string norm = NormalizeCompactAlnum(line.Text);
+            if (norm.Length > 0) latinLines.Add(norm);
+        }
+        if (latinLines.Count < 4) return false;
+
+        var romaLines = new List<string>(romaSide.Count);
+        foreach (var line in romaSide)
+        {
+            if (string.IsNullOrWhiteSpace(line.Romanization)) continue;
+            string norm = NormalizeCompactAlnum(line.Romanization);
+            if (norm.Length > 0) romaLines.Add(norm);
+        }
+        if (romaLines.Count < 4) return false;
+
+        // 1. Leading 12-20 lines concatenated 4-gram Jaccard / containment (resilient to split vs merged line breaks)
+        string latinConcat = string.Concat(latinLines.Take(20));
+        string romaConcat = string.Concat(romaLines.Take(20));
+        if (latinConcat.Length >= 40 && romaConcat.Length >= 40)
+        {
+            var latinGrams = BuildNgrams(latinConcat, 4);
+            var romaGrams = BuildNgrams(romaConcat, 4);
+            if (latinGrams.Count >= 20 && romaGrams.Count >= 20)
+            {
+                int intersection = 0;
+                foreach (string g in latinGrams)
+                {
+                    if (romaGrams.Contains(g)) intersection++;
+                }
+
+                int union = latinGrams.Count + romaGrams.Count - intersection;
+                double jaccard = union > 0 ? (double)intersection / union : 0.0;
+                double containment = (double)intersection / Math.Min(latinGrams.Count, romaGrams.Count);
+                if (jaccard >= 0.45 || containment >= 0.45)
+                {
+                    return true;
+                }
+            }
+        }
+
+        // 2. Fallback: at least 4 lines mutually contained or highly similar
+        int matchedLines = 0;
+        var matchedDistinct = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string lLine in latinLines)
+        {
+            if (lLine.Length < 8) continue;
+            bool found = false;
+            foreach (string rLine in romaLines)
+            {
+                if (rLine.Length < 8) continue;
+                if (lLine.Contains(rLine, StringComparison.Ordinal) ||
+                    rLine.Contains(lLine, StringComparison.Ordinal))
+                {
+                    found = true;
+                    break;
+                }
+
+                int minLen = Math.Min(lLine.Length, rLine.Length);
+                int maxLen = Math.Max(lLine.Length, rLine.Length);
+                if ((double)minLen / maxLen >= 0.65 && Similarity(lLine, rLine) >= 0.72)
+                {
+                    found = true;
+                    break;
+                }
+            }
+
+            if (found)
+            {
+                matchedLines++;
+                matchedDistinct.Add(lLine);
+                if (matchedLines >= 4 && matchedDistinct.Count >= 2)
+                {
+                    return true;
+                }
+            }
         }
 
         return false;

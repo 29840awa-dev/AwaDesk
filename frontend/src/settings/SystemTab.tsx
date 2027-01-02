@@ -8,6 +8,7 @@ import {
   Power,
   RefreshCw,
   RotateCcw,
+  Sparkles,
 } from 'lucide-react';
 import type { AppConfig, AudioDeviceInfo, SettingsSystemInfo } from '../bridge/types';
 import { ipcClient } from '../bridge/ipc';
@@ -18,6 +19,7 @@ interface SystemTabProps {
   audioDevices: AudioDeviceInfo[];
   systemInfo: SettingsSystemInfo | null;
   onRefreshDevices: () => void;
+  onOpenOnboarding: () => void;
   onUpdateConfig: (mutator: (draft: AppConfig) => void, debounce?: boolean) => void;
 }
 
@@ -26,6 +28,7 @@ export const SystemTab: React.FC<SystemTabProps> = ({
   audioDevices,
   systemInfo,
   onRefreshDevices,
+  onOpenOnboarding,
   onUpdateConfig,
 }) => {
   const [confirmReset, setConfirmReset] = useState(false);
@@ -102,7 +105,7 @@ export const SystemTab: React.FC<SystemTabProps> = ({
           description={
             systemInfo?.autoStartRegistered
               ? '已注册到当前 Windows 用户的登录启动项'
-              : '登录桌面时自动静默拉起桌面歌词与顶部 Bento 卡片'
+              : '登录桌面时自动静默拉起桌面歌词与顶部卡片 / 灵动岛'
           }
         >
           <ToggleSwitch
@@ -143,6 +146,22 @@ export const SystemTab: React.FC<SystemTabProps> = ({
             }
           />
         </SettingRow>
+
+        <div className="st-divider" />
+
+        <SettingRow
+          title="欢迎使用向导"
+          description="随时重温 3 步引导，快速挑好顶部形态、歌词预设与双语阅读习惯"
+        >
+          <button
+            type="button"
+            className="st-btn st-btn-sm"
+            onClick={onOpenOnboarding}
+          >
+            <Sparkles size={13} color="#e0a458" />
+            重新打开向导
+          </button>
+        </SettingRow>
       </SectionCard>
 
       {/* Shortcuts */}
@@ -151,7 +170,7 @@ export const SystemTab: React.FC<SystemTabProps> = ({
         subtitle="无需切换窗口即可随时控制桌面组件与歌词时间轴"
         icon={<Keyboard size={16} color="#e0a458" />}
       >
-        <SettingRow title="隐藏 / 显示顶部 Bento 卡片（保留歌词）">
+        <SettingRow title="隐藏 / 显示顶部卡片 / 灵动岛（保留歌词）">
           <span className="st-kbd">Ctrl + Alt + H</span>
         </SettingRow>
         <SettingRow title="当前歌曲歌词延后 200 ms（歌词快了）">
@@ -160,8 +179,11 @@ export const SystemTab: React.FC<SystemTabProps> = ({
         <SettingRow title="当前歌曲歌词提前 200 ms（歌词慢了）">
           <span className="st-kbd">Ctrl + Alt + ]</span>
         </SettingRow>
-        <SettingRow title="锁定状态下临时拖动顶部卡片位置">
+        <SettingRow title="锁定状态下临时拖动顶部卡片 / 灵动岛位置">
           <span className="st-kbd">按住 Alt + 鼠标拖动</span>
+        </SettingRow>
+        <SettingRow title="打开可视化设置中心">
+          <span className="st-kbd">左键双击系统托盘图标</span>
         </SettingRow>
       </SectionCard>
 

@@ -111,12 +111,12 @@ class AwaDeskIpcClient {
           });
         } else if (type === 'settings:getSystemInfo') {
           this.emit('settings:systemInfo', {
-            dataDirectory: 'C:\\Users\\awa\\AppData\\Local\\AwaDesk',
-            configPath: 'C:\\Users\\awa\\AppData\\Local\\AwaDesk\\config.json',
+            dataDirectory: '%LocalAppData%\\AwaDesk',
+            configPath: '%LocalAppData%\\AwaDesk\\config.json',
             cacheFileCount: 28,
             cacheTotalBytes: 245760,
             autoStartRegistered: false,
-            appVersion: '0.3.0',
+            appVersion: '1.2.0',
             installedFonts: ['Microsoft YaHei UI', 'PingFang SC', 'HarmonyOS Sans SC', 'MiSans', 'Segoe UI'],
           });
         }
@@ -163,10 +163,10 @@ class AwaDeskIpcClient {
       widgets: {
         lyric: {
           visible: true,
-          x: 1975,
+          x: 1335,
           y: 205,
           width: 565,
-          height: 920,
+          height: 800,
           locked: true,
           clickThrough: true,
           hoverAutoHide: false,
@@ -174,7 +174,7 @@ class AwaDeskIpcClient {
         },
         song: {
           visible: true,
-          x: 1975,
+          x: 1335,
           y: 35,
           width: 565,
           height: 140,
@@ -211,8 +211,7 @@ class AwaDeskIpcClient {
       },
       music: {
         provider: 'auto',
-        kuwoExePath: 'D:\\酷我音乐\\kuwo\\kuwomusic\\9.3.9.0_BD1\\bin\\kwmusic.exe',
-        autoLaunchKuwo: false,
+        allowBrowserSmtc: false,
         lyricSourcePriority: ['netease', 'kugou', 'qq', 'lrclib'],
       },
       general: {

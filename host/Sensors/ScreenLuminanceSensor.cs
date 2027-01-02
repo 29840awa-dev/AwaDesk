@@ -175,9 +175,16 @@ public sealed class ScreenLuminanceSensor : ISensorPlugin
         }
         else
         {
-            var lyricCfg = _configStore.Current.Widgets.TryGetValue("lyric", out var wc)
-                ? wc
-                : new WidgetInstanceConfig { X = 1975, Y = 205, Width = 565, Height = 920 };
+            WidgetInstanceConfig lyricCfg;
+            if (_configStore.Current.Widgets.TryGetValue("lyric", out var wc))
+            {
+                lyricCfg = wc;
+            }
+            else
+            {
+                var (lx, ly, lw, lh) = AppConfig.GetDefaultWidgetBounds("lyric");
+                lyricCfg = new WidgetInstanceConfig { X = lx, Y = ly, Width = lw, Height = lh };
+            }
             rect = new ScreenRect(
                 (int)lyricCfg.X,
                 (int)lyricCfg.Y,

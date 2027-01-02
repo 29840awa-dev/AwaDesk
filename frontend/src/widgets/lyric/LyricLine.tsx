@@ -15,18 +15,24 @@ interface LyricLineProps {
   distance: number;
   styleConfig: LyricStyleConfig;
   fontSizePx: number;
+  isVertical: boolean;
 }
 
 export const LyricLineItem = React.memo(
   React.forwardRef<LyricLineHandle, LyricLineProps>(
-    ({ line, isActive, isEnding, isPreFocused, isPassed, distance, styleConfig, fontSizePx }, ref) => {
+    (
+      { line, isActive, isEnding, isPreFocused, isPassed, distance, styleConfig, fontSizePx, isVertical },
+      ref
+    ) => {
       const wordRefs = useRef<(HTMLSpanElement | null)[]>([]);
       const currentYBufRef = useRef<Float32Array>(new Float32Array(0));
       const currentHoldBufRef = useRef<Float32Array>(new Float32Array(0));
       const lastPerfMsRef = useRef<number>(0);
       const wasActiveRef = useRef(isActive);
       const isEndingRef = useRef(isEnding);
+      const isVerticalRef = useRef(isVertical);
       isEndingRef.current = isEnding;
+      isVerticalRef.current = isVertical;
 
       // Only enable word-by-word karaoke sweep when backend provides true verbatim timestamps (YRC/KRC/QRC).
       // Plain LRC lines render as a whole line with gentle float so timing never feels off-beat.
@@ -73,6 +79,17 @@ export const LyricLineItem = React.memo(
 
         wasActiveRef.current = isActive;
       }, [isActive, isPassed, useVerbatim, realWords]);
+
+      // Clear stale per-word transforms when switching horizontal <-> vertical
+      useEffect(() => {
+        if (!useVerbatim || !realWords) return;
+        currentYBufRef.current.fill(0);
+        currentHoldBufRef.current.fill(0);
+        for (let i = 0; i < realWords.length; i++) {
+          const el = wordRefs.current[i];
+          if (el) el.style.transform = '';
+        }
+      }, [isVertical, useVerbatim, realWords]);
 
       useImperativeHandle(
         ref,
@@ -144,11 +161,19 @@ export const LyricLineItem = React.memo(
                 if (Math.abs(targetHold - curHold) < 0.008) curHold = targetHold;
                 holdBuf[i] = curHold;
 
+                const verticalNow = isVerticalRef.current;
                 if (curHold > 0.015) {
                   const microScale = 1 + 0.012 * curHold;
-                  el.style.transform = `translate3d(0, ${curY.toFixed(2)}px, 0) scale(${microScale.toFixed(4)})`;
+                  el.style.transform = verticalNow
+                    ? `translate3d(${(-curY).toFixed(2)}px, 0, 0) scale(${microScale.toFixed(4)})`
+                    : `translate3d(0, ${curY.toFixed(2)}px, 0) scale(${microScale.toFixed(4)})`;
                 } else {
-                  el.style.transform = Math.abs(curY) > 0.01 ? `translate3d(0, ${curY.toFixed(2)}px, 0)` : '';
+                  el.style.transform =
+                    Math.abs(curY) > 0.01
+                      ? verticalNow
+                        ? `translate3d(${(-curY).toFixed(2)}px, 0, 0)`
+                        : `translate3d(0, ${curY.toFixed(2)}px, 0)`
+                      : '';
                 }
               } else {
                 if (el.style.transform) el.style.transform = '';
@@ -165,25 +190,33 @@ export const LyricLineItem = React.memo(
             }
           },
         }),
-        [useVerbatim, realWords, styleConfig.currentLyricEnhanced]
+        [useVerbatim, realWords, styleConfig.currentLyricEnhanced, isVertical]
       );
 
       const isFullActive = isActive && !isEnding;
       const scale = styleConfig.scaleEffectEnabled
-        ? isFullActive
-          ? 1.14
-          : isPreFocused
-            ? 1.04
-            : 0.94
+        ? isVertical
+          ? isFullActive
+            ? 1.18
+            : isPreFocused
+              ? 1.0
+              : 0.86
+          : isFullActive
+            ? 1.14
+            : isPreFocused
+              ? 1.04
+              : 0.94
         : 1.0;
-      const wholeLineFloatY =
+      const wholeLineFloat =
         !useVerbatim && isFullActive && styleConfig.currentLyricEnhanced ? -1.4 : 0;
       const lineTransform =
-        wholeLineFloatY !== 0
-          ? `translate3d(0, ${wholeLineFloatY}px, 0) scale(${scale})`
+        wholeLineFloat !== 0
+          ? isVertical
+            ? `translate3d(${(-wholeLineFloat).toFixed(2)}px, 0, 0) scale(${scale})`
+            : `translate3d(0, ${wholeLineFloat}px, 0) scale(${scale})`
           : `scale(${scale})`;
 
-      const opacity = isActive
+      const baseOpacity = isActive
         ? isEnding
           ? 0.26
           : 1
@@ -196,6 +229,7 @@ export const LyricLineItem = React.memo(
             : useVerbatim
               ? Math.max(0.24, 0.94 * Math.pow(0.82, Math.max(0, distance - 1)))
               : Math.max(0.12, 0.42 * Math.pow(0.82, Math.max(0, distance - 1)));
+      const opacity = isVertical && !isActive ? baseOpacity * 0.72 : baseOpacity;
       const blurPx = styleConfig.blurEffectEnabled
         ? isActive
           ? isEnding
@@ -217,14 +251,18 @@ export const LyricLineItem = React.memo(
           ? `blur(${blurPx.toFixed(2)}px) drop-shadow(0 var(--lyric-shadow-y) var(--lyric-shadow-blur) var(--lyric-shadow))`
           : `drop-shadow(0 var(--lyric-shadow-y) var(--lyric-shadow-blur) var(--lyric-shadow))`;
 
-      const transformOrigin =
-        styleConfig.textAlign === 'left'
+      const transformOrigin = isVertical
+        ? 'center center'
+        : styleConfig.textAlign === 'left'
           ? 'left center'
           : styleConfig.textAlign === 'right'
             ? 'right center'
             : 'center center';
 
       const subFontSizePx = Math.max(11, Math.round(fontSizePx * styleConfig.subLineFontSize));
+      const romaFontSizePx = isVertical
+        ? Math.max(10, Math.round(subFontSizePx * 0.78))
+        : subFontSizePx;
       const effectiveSubMode =
         styleConfig.subLineMode ?? (styleConfig.showTranslation ? 'translation' : 'off');
       const romaText = line.romanization?.trim() || null;
@@ -237,13 +275,20 @@ export const LyricLineItem = React.memo(
         (effectiveSubMode === 'both' && Boolean(transText)) ||
         (effectiveSubMode === 'romanization' && !romaText && Boolean(transText));
 
+      const hideInactiveRoma = Boolean(styleConfig.romaOnlyActiveLine) && !isActive;
+
       const activeSubOpacity = Math.min(1, Math.max(0.35, styleConfig.subLineOpacity + 0.2));
       const inactiveSubOpacity = Math.min(0.95, Math.max(0.28, styleConfig.subLineOpacity * 0.85));
       const subOpacity = isFullActive ? activeSubOpacity : inactiveSubOpacity;
+      const romaOpacity = hideInactiveRoma
+        ? 0
+        : isVertical && !isFullActive
+          ? Math.max(0.2, subOpacity * 0.76)
+          : subOpacity;
 
       return (
         <div
-          className={`lyric-line ${isActive ? 'is-active' : 'is-inactive'} ${isPassed ? 'is-passed' : ''} ${isNear ? 'is-near' : ''}`}
+          className={`lyric-line ${isVertical ? 'is-vertical' : ''} ${isActive ? 'is-active' : 'is-inactive'} ${isPassed ? 'is-passed' : ''} ${isNear ? 'is-near' : ''}`}
           style={{
             opacity,
             transform: lineTransform,
@@ -278,10 +323,11 @@ export const LyricLineItem = React.memo(
 
           {showRoma && (
             <div
-              className="lyric-roma-text"
+              className={`lyric-roma-text ${hideInactiveRoma ? 'is-roma-collapsed' : ''}`}
+              aria-hidden={hideInactiveRoma || undefined}
               style={{
-                fontSize: `${subFontSizePx}px`,
-                opacity: subOpacity,
+                fontSize: `${romaFontSizePx}px`,
+                opacity: romaOpacity,
               }}
             >
               {romaText}

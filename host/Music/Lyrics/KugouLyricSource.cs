@@ -45,58 +45,33 @@ public sealed class KugouLyricSource : ILyricSource
     {
         try
         {
-            string query = string.IsNullOrWhiteSpace(author) ? title : $"{title} {author}";
-            string dashQuery = string.IsNullOrWhiteSpace(author) ? title : $"{author} - {title}";
+            var (candidates, albumName, songDurationMs) = await ResolveCandidatesAsync(title, title, author, targetDurationMs, cancellationToken);
 
-            string albumName = "";
-            int songDurationMs = 0;
-            List<KugouLyricCandidate> candidates;
+            static bool IsDurationAligned(int durMs, int? targetMs) =>
+                targetMs is null or <= 30_000 ||
+                durMs <= 0 ||
+                Math.Abs(durMs - targetMs.Value) <= 5_000;
 
-            // 1. Resolve exact studio song hash & duration via mobilecdn (aligned to Kuwo's targetDurationMs when available)
-            var songHit = await SearchSongMetaAsync(query, title, author, targetDurationMs, cancellationToken);
-            if (songHit is not null)
+            bool hasHighConfidenceAligned = candidates.Any(c =>
+                c.Score >= 0.78 && IsDurationAligned(c.DurationMs, targetDurationMs));
+
+            string baseTitle = LyricParser.StripHyphenVersionSuffix(title);
+            if (!hasHighConfidenceAligned &&
+                !string.IsNullOrWhiteSpace(baseTitle) &&
+                !string.Equals(baseTitle, title.Trim(), StringComparison.OrdinalIgnoreCase))
             {
-                albumName = songHit.Value.Album;
-                songDurationMs = songHit.Value.DurationMs;
-                string guidedKeyword = string.IsNullOrWhiteSpace(songHit.Value.Singer)
-                    ? songHit.Value.Song
-                    : $"{songHit.Value.Singer} - {songHit.Value.Song}";
-
-                // Prefer Kuwo's exact targetDurationMs ruler so Kugou returns KRC for the exact same audio master
-                int? preferredDurationMs = targetDurationMs is > 0
-                    ? targetDurationMs
-                    : (songHit.Value.DurationMs > 0 ? songHit.Value.DurationMs : null);
-
-                bool hashMatchesTarget = targetDurationMs is null or <= 0 ||
-                                         songHit.Value.DurationMs <= 0 ||
-                                         Math.Abs(songHit.Value.DurationMs - targetDurationMs.Value) <= 8_000;
-
-                candidates = await SearchLyricCandidatesAsync(
-                    guidedKeyword,
-                    title,
-                    author,
-                    hashMatchesTarget ? songHit.Value.Hash : null,
-                    preferredDurationMs,
-                    cancellationToken);
-
-                if (candidates.Count == 0 && hashMatchesTarget)
+                var (fallbackCandidates, fallbackAlbum, fallbackDurMs) = await ResolveCandidatesAsync(baseTitle, title, author, targetDurationMs, cancellationToken);
+                MergeCandidates(candidates, fallbackCandidates);
+                if (string.IsNullOrWhiteSpace(albumName) && !string.IsNullOrWhiteSpace(fallbackAlbum))
                 {
-                    candidates = await SearchLyricCandidatesAsync(dashQuery, title, author, null, preferredDurationMs, cancellationToken);
+                    albumName = fallbackAlbum;
                 }
-                else if (candidates.Count == 0 && !hashMatchesTarget)
+                if (songDurationMs <= 0 && fallbackDurMs > 0)
                 {
-                    // Fallback to songHit's own hash if duration-guided keyword search returned nothing
-                    candidates = await SearchLyricCandidatesAsync(guidedKeyword, title, author, songHit.Value.Hash, songHit.Value.DurationMs, cancellationToken);
+                    songDurationMs = fallbackDurMs;
                 }
-            }
-            else
-            {
-                int? preferredDurationMs = targetDurationMs is > 0 ? targetDurationMs : null;
-                candidates = await SearchLyricCandidatesAsync(dashQuery, title, author, null, preferredDurationMs, cancellationToken);
-                if (candidates.Count == 0)
-                {
-                    candidates = await SearchLyricCandidatesAsync(query, title, author, null, preferredDurationMs, cancellationToken);
-                }
+                int? sortDurMs = targetDurationMs is > 0 ? targetDurationMs : (songDurationMs > 0 ? songDurationMs : null);
+                SortCandidates(candidates, title, sortDurMs);
             }
 
             if (candidates.Count == 0) return null;
@@ -178,6 +153,123 @@ public sealed class KugouLyricSource : ILyricSource
         int DurationMs,
         double Score);
 
+    private static async Task<(List<KugouLyricCandidate> Candidates, string AlbumName, int SongDurationMs)> ResolveCandidatesAsync(
+        string searchTitle,
+        string originalTitle,
+        string author,
+        int? targetDurationMs,
+        CancellationToken cancellationToken)
+    {
+        string query = string.IsNullOrWhiteSpace(author) ? searchTitle : $"{searchTitle} {author}";
+        string dashQuery = string.IsNullOrWhiteSpace(author) ? searchTitle : $"{author} - {searchTitle}";
+
+        string albumName = "";
+        int songDurationMs = 0;
+        List<KugouLyricCandidate> candidates;
+
+        // 1. Resolve exact studio song hash & duration via mobilecdn (aligned to targetDurationMs when available)
+        var songHit = await SearchSongMetaAsync(query, originalTitle, author, targetDurationMs, cancellationToken);
+        if (songHit is not null)
+        {
+            albumName = songHit.Value.Album;
+            songDurationMs = songHit.Value.DurationMs;
+            string guidedKeyword = string.IsNullOrWhiteSpace(songHit.Value.Singer)
+                ? songHit.Value.Song
+                : $"{songHit.Value.Singer} - {songHit.Value.Song}";
+
+            // Prefer caller's exact targetDurationMs ruler so Kugou returns KRC for the exact same audio master
+            int? preferredDurationMs = targetDurationMs is > 0
+                ? targetDurationMs
+                : (songHit.Value.DurationMs > 0 ? songHit.Value.DurationMs : null);
+
+            bool hashMatchesTarget = targetDurationMs is null or <= 0 ||
+                                     songHit.Value.DurationMs <= 0 ||
+                                     Math.Abs(songHit.Value.DurationMs - targetDurationMs.Value) <= 8_000;
+
+            candidates = await SearchLyricCandidatesAsync(
+                guidedKeyword,
+                originalTitle,
+                author,
+                hashMatchesTarget ? songHit.Value.Hash : null,
+                preferredDurationMs,
+                cancellationToken);
+
+            if (candidates.Count == 0 && hashMatchesTarget)
+            {
+                candidates = await SearchLyricCandidatesAsync(dashQuery, originalTitle, author, null, preferredDurationMs, cancellationToken);
+            }
+            else if (candidates.Count == 0 && !hashMatchesTarget)
+            {
+                // Fallback to songHit's own hash if duration-guided keyword search returned nothing
+                candidates = await SearchLyricCandidatesAsync(guidedKeyword, originalTitle, author, songHit.Value.Hash, songHit.Value.DurationMs, cancellationToken);
+            }
+        }
+        else
+        {
+            int? preferredDurationMs = targetDurationMs is > 0 ? targetDurationMs : null;
+            candidates = await SearchLyricCandidatesAsync(dashQuery, originalTitle, author, null, preferredDurationMs, cancellationToken);
+            if (candidates.Count == 0)
+            {
+                candidates = await SearchLyricCandidatesAsync(query, originalTitle, author, null, preferredDurationMs, cancellationToken);
+            }
+        }
+
+        return (candidates, albumName, songDurationMs);
+    }
+
+    private static void MergeCandidates(List<KugouLyricCandidate> target, List<KugouLyricCandidate> incoming)
+    {
+        if (incoming.Count == 0) return;
+
+        var indexByKey = new Dictionary<(string Id, string AccessKey), int>(target.Count + incoming.Count);
+        for (int i = 0; i < target.Count; i++)
+        {
+            indexByKey.TryAdd((target[i].Id, target[i].AccessKey), i);
+        }
+
+        foreach (var cand in incoming)
+        {
+            var key = (cand.Id, cand.AccessKey);
+            if (indexByKey.TryGetValue(key, out int idx))
+            {
+                var cur = target[idx];
+                if (cand.Score > cur.Score || (Math.Abs(cand.Score - cur.Score) < 1e-9 && cand.KugouScore > cur.KugouScore))
+                {
+                    target[idx] = cand;
+                }
+            }
+            else
+            {
+                indexByKey[key] = target.Count;
+                target.Add(cand);
+            }
+        }
+    }
+
+    private static void SortCandidates(List<KugouLyricCandidate> results, string title, int? durationMs)
+    {
+        bool hasFullLengthCandidate = results.Any(r => r.DurationMs >= 90_000);
+        results.Sort((a, b) =>
+        {
+            double Rank(KugouLyricCandidate c)
+            {
+                double r = c.Score + LyricParser.ComputeDurationAdjustment(c.DurationMs, durationMs);
+                if (durationMs is > 30_000 && c.DurationMs > 0)
+                {
+                    int diff = Math.Abs(c.DurationMs - durationMs.Value);
+                    if (diff <= 5_000) r += 0.35;
+                }
+                if (LyricParser.HasUnrequestedVersionTag(title, c.Song)) r -= 0.15;
+                if (c.KrcType == 1) r += 0.05;
+                if (hasFullLengthCandidate && c.DurationMs > 0 && c.DurationMs < 90_000) r -= 0.25;
+                return r;
+            }
+
+            int cmp = Rank(b).CompareTo(Rank(a));
+            return cmp != 0 ? cmp : b.KugouScore.CompareTo(a.KugouScore);
+        });
+    }
+
     private static async Task<List<KugouLyricCandidate>> SearchLyricCandidatesAsync(
         string query,
         string title,
@@ -211,8 +303,16 @@ public sealed class KugouLyricSource : ILyricSource
                 return results;
             }
 
+            bool queryMentionsPiano =
+                title.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+                author.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+                title.Contains("钢琴", StringComparison.Ordinal) ||
+                author.Contains("钢琴", StringComparison.Ordinal);
+
+            int idx = 0;
             foreach (var c in candsEl.EnumerateArray())
             {
+                int curIdx = idx++;
                 string id = ReadStringProp(c, "id");
                 string accessKey = ReadStringProp(c, "accesskey");
                 if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(accessKey))
@@ -225,12 +325,26 @@ public sealed class KugouLyricSource : ILyricSource
                 int kgScore = ReadIntProp(c, "score");
 
                 double score = LyricParser.ScoreCandidate(title, author, song, singer);
+                bool isUnrequestedPianoArtist = !queryMentionsPiano &&
+                    (singer.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+                     singer.Contains("钢琴", StringComparison.Ordinal));
+                if (isUnrequestedPianoArtist)
+                {
+                    score = Math.Max(0.0, score - 0.12);
+                }
+
                 // When queried by exact matched hash, trust Kugou's hash mapping slightly more if title is empty
                 if (score < 0.42 && !string.IsNullOrWhiteSpace(hash) && string.IsNullOrWhiteSpace(song))
                 {
                     score = 0.78;
                 }
+
+                bool highArtistMatch = !string.IsNullOrWhiteSpace(author) &&
+                                       LyricParser.ComputeTextSimilarity(author, singer) >= 0.80;
+                int maxCrossScriptIdx = highArtistMatch ? 8 : 5;
                 if (score < 0.42 &&
+                    !isUnrequestedPianoArtist &&
+                    (!string.IsNullOrWhiteSpace(hash) || curIdx < maxCrossScriptIdx) &&
                     LyricParser.IsCrossScriptArtist(title, song) &&
                     !LyricParser.HasUnrequestedVersionTag(title, song) &&
                     (!string.IsNullOrWhiteSpace(hash) ||
@@ -249,25 +363,7 @@ public sealed class KugouLyricSource : ILyricSource
                 results.RemoveAll(c => c.DurationMs > 0 && Math.Abs(c.DurationMs - durationMs.Value) > 15_000);
             }
 
-            bool hasFullLengthCandidate = results.Any(r => r.DurationMs >= 90_000);
-            results.Sort((a, b) =>
-            {
-                double Rank(KugouLyricCandidate c)
-                {
-                    double r = c.Score + LyricParser.ComputeDurationAdjustment(c.DurationMs, durationMs);
-                    if (durationMs is > 30_000 && c.DurationMs > 0)
-                    {
-                        int diff = Math.Abs(c.DurationMs - durationMs.Value);
-                        if (diff <= 5_000) r += 0.35;
-                    }
-                    if (c.KrcType == 1) r += 0.05;
-                    if (hasFullLengthCandidate && c.DurationMs > 0 && c.DurationMs < 90_000) r -= 0.25;
-                    return r;
-                }
-
-                int cmp = Rank(b).CompareTo(Rank(a));
-                return cmp != 0 ? cmp : b.KugouScore.CompareTo(a.KugouScore);
-            });
+            SortCandidates(results, title, durationMs);
         }
         catch { }
 
@@ -298,6 +394,12 @@ public sealed class KugouLyricSource : ILyricSource
                 return null;
             }
 
+            bool queryMentionsPiano =
+                title.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+                author.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+                title.Contains("钢琴", StringComparison.Ordinal) ||
+                author.Contains("钢琴", StringComparison.Ordinal);
+
             KugouSongMeta? best = null;
             double bestRank = double.NegativeInfinity;
             int idx = 0;
@@ -313,8 +415,20 @@ public sealed class KugouLyricSource : ILyricSource
                 int durSec = ReadIntProp(item, "duration");
                 int durMs = durSec * 1000;
                 double score = LyricParser.ScoreCandidate(title, author, song, singer);
+                bool isUnrequestedPianoArtist = !queryMentionsPiano &&
+                    (singer.Contains("piano", StringComparison.OrdinalIgnoreCase) ||
+                     singer.Contains("钢琴", StringComparison.Ordinal));
+                if (isUnrequestedPianoArtist)
+                {
+                    score = Math.Max(0.0, score - 0.12);
+                }
+
+                bool highArtistMatch = !string.IsNullOrWhiteSpace(author) &&
+                                       LyricParser.ComputeTextSimilarity(author, singer) >= 0.80;
+                int maxCrossScriptIdx = highArtistMatch ? 8 : 5;
                 if (score < 0.45 &&
-                    curIdx < 3 &&
+                    !isUnrequestedPianoArtist &&
+                    curIdx < maxCrossScriptIdx &&
                     LyricParser.IsCrossScriptArtist(title, song) &&
                     !LyricParser.HasUnrequestedVersionTag(title, song) &&
                     targetDurationMs is > 30_000 &&
@@ -326,6 +440,10 @@ public sealed class KugouLyricSource : ILyricSource
                 if (score < 0.45) continue;
 
                 double rank = score + LyricParser.ComputeDurationAdjustment(durMs, targetDurationMs);
+                if (LyricParser.HasUnrequestedVersionTag(title, song))
+                {
+                    rank -= 0.15;
+                }
                 if (targetDurationMs is > 30_000 && durMs > 0)
                 {
                     int diff = Math.Abs(durMs - targetDurationMs.Value);

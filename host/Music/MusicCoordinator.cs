@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -46,6 +47,7 @@ public sealed class MusicCoordinator : IDisposable
     private LyricDocument _currentLyrics = new(false, false, "none", Array.Empty<LyricLine>(), "纯音乐，请欣赏");
     private MediaControlCapabilities _currentCapabilities = new(false, false, false, false, false, false, "");
     private volatile IMediaControlProvider? _activeControlProvider;
+    private volatile CompositeMusicProvider? _activeCompositeProvider;
 
     private CancellationTokenSource? _fetchCts;
     private Thread? _pollThread;
@@ -192,7 +194,7 @@ public sealed class MusicCoordinator : IDisposable
             title = _currentTitle;
             author = _currentAuthor;
             trackKey = _currentTrackKey;
-            knownDurationMs = string.Equals(_currentSource, "spotify", StringComparison.OrdinalIgnoreCase) && _currentDurationMs > 30_000
+            knownDurationMs = !string.Equals(_currentSource, "kuwo", StringComparison.OrdinalIgnoreCase) && _currentDurationMs > 30_000
                 ? _currentDurationMs
                 : null;
             _fetchHadKnownDuration = knownDurationMs.HasValue;
@@ -248,11 +250,22 @@ public sealed class MusicCoordinator : IDisposable
         return ctrl.TryFocusPlayerWindow();
     }
 
+    public Task<IReadOnlyList<SmtcSessionSnapshot>> GetDetectedSmtcSessionsAsync(CancellationToken ct = default)
+    {
+        var comp = _activeCompositeProvider;
+        if (_disposed || comp is null)
+        {
+            return Task.FromResult<IReadOnlyList<SmtcSessionSnapshot>>(Array.Empty<SmtcSessionSnapshot>());
+        }
+        return comp.GetDetectedSmtcSessionsSnapshotAsync(ct);
+    }
+
     private void PollLoop()
     {
         using var provider = _providerFactory();
         var controlProvider = provider as IMediaControlProvider;
         _activeControlProvider = controlProvider;
+        _activeCompositeProvider = provider as CompositeMusicProvider;
         long lastClockBroadcastTick = 0;
 
         try
@@ -289,6 +302,7 @@ public sealed class MusicCoordinator : IDisposable
         finally
         {
             _activeControlProvider = null;
+            _activeCompositeProvider = null;
         }
     }
 
@@ -410,7 +424,7 @@ public sealed class MusicCoordinator : IDisposable
 
                     if (!string.IsNullOrWhiteSpace(snap.LocalCoverUrl) &&
                         !string.Equals(_currentCoverUrl, snap.LocalCoverUrl, StringComparison.Ordinal) &&
-                        (string.IsNullOrEmpty(_currentCoverUrl) || string.Equals(snapSource, "spotify", StringComparison.OrdinalIgnoreCase)))
+                        (string.IsNullOrEmpty(_currentCoverUrl) || !string.Equals(snapSource, "kuwo", StringComparison.OrdinalIgnoreCase)))
                     {
                         _currentCoverUrl = snap.LocalCoverUrl;
                         trackMetaUpdated = true;
