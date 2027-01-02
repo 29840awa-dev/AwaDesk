@@ -296,6 +296,13 @@ export const SongCardWidget: React.FC = () => {
   const songCfg = config?.widgets?.song;
   const isUnlocked = songCfg ? !songCfg.locked : false;
   const isDraggable = isUnlocked || altInteractive;
+  const cardStyle = config?.general?.cardStyle;
+  const cardStyleClass =
+    cardStyle === 'apple'
+      ? ' bento-style-apple'
+      : cardStyle === 'matte'
+      ? ' bento-style-matte'
+      : '';
 
   const rootStyle = useMemo<React.CSSProperties>(() => {
     return {
@@ -327,7 +334,7 @@ export const SongCardWidget: React.FC = () => {
 
   return (
     <div
-      className={`bento-root ${isDraggable ? 'is-draggable' : ''}`}
+      className={`bento-root${cardStyleClass}${isDraggable ? ' is-draggable' : ''}`}
       style={rootStyle}
       onMouseDown={handleMouseDown}
       onContextMenu={(e) => e.preventDefault()}

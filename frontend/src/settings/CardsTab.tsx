@@ -18,7 +18,7 @@ import type {
   WidgetInstanceConfig,
 } from '../bridge/types';
 import { ipcClient } from '../bridge/ipc';
-import { SectionCard, SettingRow, ToggleSwitch } from './components';
+import { SectionCard, SegmentedControl, SettingRow, ToggleSwitch } from './components';
 
 interface CardsTabProps {
   config: AppConfig;
@@ -99,6 +99,33 @@ export const CardsTab: React.FC<CardsTabProps> = ({
           </div>
         }
       >
+        {id === 'song' && (
+          <SettingRow
+            title="卡片视觉风格"
+            description="经典哑光为原始纯色质感；黑金微光带紧致微高光；原生苹果为大圆角通透玻璃质感"
+          >
+            <SegmentedControl<'matte' | 'obsidian' | 'apple'>
+              value={
+                config.general.cardStyle === 'apple'
+                  ? 'apple'
+                  : config.general.cardStyle === 'matte'
+                  ? 'matte'
+                  : 'obsidian'
+              }
+              options={[
+                { value: 'matte', label: '经典哑光' },
+                { value: 'obsidian', label: '黑金微光' },
+                { value: 'apple', label: '原生苹果' },
+              ]}
+              onChange={(v) =>
+                onUpdateConfig((draft) => {
+                  draft.general.cardStyle = v;
+                })
+              }
+            />
+          </SettingRow>
+        )}
+
         <SettingRow
           title="锁定位置"
           description={

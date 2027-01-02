@@ -26,7 +26,7 @@
   display: flex;
   background: var(--st-bg);
   color: var(--st-text);
-  font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
+  font-family: "MiSans", "PingFang SC", "HarmonyOS Sans SC", "Segoe UI Variable Text", "Noto Sans SC", "Microsoft YaHei UI", "Segoe UI", sans-serif;
   font-size: 13.5px;
   line-height: 1.45;
   overflow: hidden;
@@ -140,6 +140,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
 .st-sidebar-cover {
@@ -281,12 +282,14 @@
 /* Bento Section Card */
 .st-card {
   background: var(--st-card);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.028) 0%, rgba(255, 255, 255, 0) 45%);
   border: 1px solid var(--st-border);
   border-radius: 14px;
   padding: 16px 18px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 4px 16px rgba(0, 0, 0, 0.18);
 }
 
 .st-card-header {

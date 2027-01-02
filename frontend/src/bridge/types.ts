@@ -49,6 +49,7 @@ export interface GeneralConfig {
   hideLyricOnFullscreen: boolean;
   autoStart: boolean;
   pinnedAudioDeviceId: string;
+  cardStyle?: 'matte' | 'obsidian' | 'apple';
 }
 
 export interface AppConfig {

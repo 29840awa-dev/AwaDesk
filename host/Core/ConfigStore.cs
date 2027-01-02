@@ -62,6 +62,7 @@ public sealed class GeneralConfig
     public bool HideLyricOnFullscreen { get; set; } = false;
     public bool AutoStart { get; set; } = false;
     public string PinnedAudioDeviceId { get; set; } = "";
+    public string CardStyle { get; set; } = "obsidian"; // matte, obsidian, apple
 }
 
 public sealed class AppConfig
@@ -87,6 +88,15 @@ public sealed class AppConfig
         Lyric ??= new LyricStyleConfig();
         Music ??= new MusicConfig();
         General ??= new GeneralConfig();
+
+        string? normalizedCardStyle = General.CardStyle?.Trim();
+        General.CardStyle = normalizedCardStyle?.ToLowerInvariant() switch
+        {
+            "matte" => "matte",
+            "apple" => "apple",
+            "obsidian" => "obsidian",
+            _ => "obsidian"
+        };
 
         if (!Widgets.ContainsKey("lyric"))
         {
