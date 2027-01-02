@@ -106,6 +106,7 @@ export const IslandWidget: React.FC = () => {
     canPlayPause: false,
     canPrevious: false,
     canNext: false,
+    canSeek: false,
     canFocusPlayer: false,
     activeSource: '',
   });
@@ -143,6 +144,15 @@ export const IslandWidget: React.FC = () => {
   const volThrottleTimerRef = useRef<number | null>(null);
   const latestVolumeRef = useRef(0);
 
+  // Interactive seekbar scrubbing & hover preview state
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [isHoveringProgress, setIsHoveringProgress] = useState(false);
+  const scrubbingRef = useRef(false);
+  const scrubRatioRef = useRef(0);
+  const seekLockUntilPerfRef = useRef(0);
+  const seekLockTargetMsRef = useRef(0);
+  const lastTrackKeyRef = useRef('');
+
   // Playback clock & direct DOM refs (expanded progress bar)
   const hasSongRef = useRef(false);
   const clockRef = useRef({
@@ -152,6 +162,8 @@ export const IslandWidget: React.FC = () => {
     anchorPerfMs: performance.now(),
   });
   const progressFillRef = useRef<HTMLDivElement | null>(null);
+  const progressThumbRef = useRef<HTMLDivElement | null>(null);
+  const seekTooltipRef = useRef<HTMLDivElement | null>(null);
   const elapsedTextRef = useRef<HTMLSpanElement | null>(null);
   const lastElapsedSecRef = useRef(-1);
 
@@ -185,7 +197,36 @@ export const IslandWidget: React.FC = () => {
     islandConfig,
   });
 
+  const applyProgressVisual = useCallback((ratio: number, posMs: number, hasSong: boolean) => {
+    const clampedRatio = Math.max(0, Math.min(1, ratio));
+    const pctStr = `${(clampedRatio * 100).toFixed(3)}%`;
+
+    if (progressFillRef.current) {
+      if (clampedRatio <= 0.0005) {
+        progressFillRef.current.style.width = '0%';
+        progressFillRef.current.style.minWidth = '0px';
+      } else {
+        progressFillRef.current.style.width = pctStr;
+        progressFillRef.current.style.minWidth = '7px';
+      }
+    }
+
+    if (progressThumbRef.current) {
+      progressThumbRef.current.style.left = `clamp(5px, ${pctStr}, calc(100% - 5px))`;
+    }
+
+    const curSec = hasSong ? Math.floor(Math.max(0, posMs) / 1000) : -1;
+    if (curSec !== lastElapsedSecRef.current) {
+      lastElapsedSecRef.current = curSec;
+      if (elapsedTextRef.current) {
+        elapsedTextRef.current.textContent = hasSong ? formatMs(posMs) : '00:00';
+      }
+    }
+  }, []);
+
   const syncProgressDom = useCallback(() => {
+    if (scrubbingRef.current) return;
+
     const clk = clockRef.current;
     const hasSong = hasSongRef.current;
 
@@ -201,24 +242,8 @@ export const IslandWidget: React.FC = () => {
     const ratio =
       hasSong && clk.durationMs > 0 ? Math.max(0, Math.min(1, posMs / clk.durationMs)) : 0;
 
-    if (progressFillRef.current) {
-      if (ratio <= 0.0005) {
-        progressFillRef.current.style.width = '0%';
-        progressFillRef.current.style.minWidth = '0px';
-      } else {
-        progressFillRef.current.style.width = `${(ratio * 100).toFixed(3)}%`;
-        progressFillRef.current.style.minWidth = '7px';
-      }
-    }
-
-    const curSec = hasSong ? Math.floor(posMs / 1000) : -1;
-    if (curSec !== lastElapsedSecRef.current) {
-      lastElapsedSecRef.current = curSec;
-      if (elapsedTextRef.current) {
-        elapsedTextRef.current.textContent = hasSong ? formatMs(posMs) : '00:00';
-      }
-    }
-  }, []);
+    applyProgressVisual(ratio, posMs, hasSong);
+  }, [applyProgressVisual]);
 
   const sendVolumeThrottled = useCallback((vol: number, immediate = false) => {
     const clamped = Math.max(0, Math.min(1, vol));
@@ -270,6 +295,11 @@ export const IslandWidget: React.FC = () => {
       setCapabilities(caps);
     });
     const unsubTrack = ipcClient.subscribe('music:track', (t) => {
+      const nextKey = t.hasSong ? `${t.title}|${t.author}` : '';
+      if (nextKey !== lastTrackKeyRef.current) {
+        lastTrackKeyRef.current = nextKey;
+        seekLockUntilPerfRef.current = 0;
+      }
       hasSongRef.current = t.hasSong;
       setTrack(t);
       if (t.durationMs > 0) {
@@ -284,12 +314,26 @@ export const IslandWidget: React.FC = () => {
       syncProgressDom();
     });
     const unsubPlayback = ipcClient.subscribe('music:playback', (pb: PlaybackClockPayload) => {
-      clockRef.current = {
-        positionMs: pb.positionMs,
-        durationMs: pb.durationMs > 0 ? pb.durationMs : clockRef.current.durationMs,
-        isPaused: pb.isPaused,
-        anchorPerfMs: performance.now(),
-      };
+      const nowPerf = performance.now();
+      const nextDur = pb.durationMs > 0 ? pb.durationMs : clockRef.current.durationMs;
+      const inSeekLock = nowPerf < seekLockUntilPerfRef.current;
+
+      if (inSeekLock && Math.abs(pb.positionMs - seekLockTargetMsRef.current) > 1500) {
+        // Ignore stale pre-seek position frame while optimistic seek lock is active
+        clockRef.current.durationMs = nextDur;
+        clockRef.current.isPaused = pb.isPaused;
+      } else {
+        if (inSeekLock && Math.abs(pb.positionMs - seekLockTargetMsRef.current) <= 1500) {
+          seekLockUntilPerfRef.current = 0;
+        }
+        clockRef.current = {
+          positionMs: pb.positionMs,
+          durationMs: nextDur,
+          isPaused: pb.isPaused,
+          anchorPerfMs: nowPerf,
+        };
+      }
+
       setIsPaused(pb.isPaused);
       setOptimisticPaused((cur) => (cur !== null && cur === pb.isPaused ? null : cur));
       if (pb.durationMs > 0) {
@@ -413,21 +457,50 @@ export const IslandWidget: React.FC = () => {
       unsubAudio();
       if (optimisticTimerRef.current !== null) window.clearTimeout(optimisticTimerRef.current);
       if (volThrottleTimerRef.current !== null) window.clearTimeout(volThrottleTimerRef.current);
-      if (volDraggingRef.current) {
+      if (volDraggingRef.current || scrubbingRef.current) {
         volDraggingRef.current = false;
+        scrubbingRef.current = false;
         ipcClient.send('island:pointerCapture', { active: false });
       }
     };
   }, [handleAudioFrame, handleBatteryFrame, handleTrackFrame, syncProgressDom]);
 
+  const isSeekable =
+    capabilities.canSeek && track.hasSong && durationMs > 0 && !altInteractive;
+
   // Release pointer capture safety net if forced hidden or collapsed mid-drag
   useEffect(() => {
-    if ((forceHidden || visualState !== 'expanded') && volDraggingRef.current) {
-      volDraggingRef.current = false;
-      setDraggingVolume(null);
-      ipcClient.send('island:pointerCapture', { active: false });
+    if (forceHidden || visualState !== 'expanded') {
+      const hadCapture = volDraggingRef.current || scrubbingRef.current;
+      if (volDraggingRef.current) {
+        volDraggingRef.current = false;
+        setDraggingVolume(null);
+      }
+      if (scrubbingRef.current) {
+        scrubbingRef.current = false;
+        setIsScrubbing(false);
+      }
+      setIsHoveringProgress(false);
+      if (hadCapture) {
+        ipcClient.send('island:pointerCapture', { active: false });
+      }
     }
   }, [forceHidden, visualState]);
+
+  // Cancel active seek scrub if seekability drops (e.g. switched to Kuwo or Alt-drag)
+  useEffect(() => {
+    if (!isSeekable) {
+      if (scrubbingRef.current) {
+        scrubbingRef.current = false;
+        setIsScrubbing(false);
+        if (!volDraggingRef.current) {
+          ipcClient.send('island:pointerCapture', { active: false });
+        }
+        syncProgressDom();
+      }
+      setIsHoveringProgress(false);
+    }
+  }, [isSeekable, syncProgressDom]);
 
   // Extract album color palette (reusing SongCard color extractor)
   useEffect(() => {
@@ -560,6 +633,123 @@ export const IslandWidget: React.FC = () => {
     if (e.button !== 0 || !altInteractive) return;
     e.preventDefault();
     ipcClient.send('window:startDrag', { widgetId: 'island' });
+  };
+
+  // Interactive seekbar pointer handlers (Block 6 middle progress bar)
+  const computeProgressRatio = (el: HTMLDivElement, clientX: number): number => {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  };
+
+  const updateSeekTooltipDom = (ratio: number) => {
+    const dur = clockRef.current.durationMs || durationMs;
+    const tipEl = seekTooltipRef.current;
+    if (!tipEl || dur <= 0) return;
+    const pct = `${(Math.max(0, Math.min(1, ratio)) * 100).toFixed(2)}%`;
+    tipEl.style.left = `clamp(24px, ${pct}, calc(100% - 24px))`;
+    tipEl.textContent = formatMs(ratio * dur);
+  };
+
+  const handleProgressPointerEnter = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isSeekable) return;
+    setIsHoveringProgress(true);
+    const ratio = computeProgressRatio(e.currentTarget, e.clientX);
+    updateSeekTooltipDom(ratio);
+  };
+
+  const handleProgressPointerLeave = () => {
+    if (scrubbingRef.current) return;
+    setIsHoveringProgress(false);
+  };
+
+  const handleProgressPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !isSeekable) return;
+    e.stopPropagation();
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    scrubbingRef.current = true;
+    setIsScrubbing(true);
+    setIsHoveringProgress(true);
+    ipcClient.send('island:pointerCapture', { active: true });
+
+    const ratio = computeProgressRatio(e.currentTarget, e.clientX);
+    scrubRatioRef.current = ratio;
+    const dur = clockRef.current.durationMs || durationMs;
+    const targetMs = ratio * dur;
+    applyProgressVisual(ratio, targetMs, true);
+    updateSeekTooltipDom(ratio);
+  };
+
+  const handleProgressPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isSeekable && !scrubbingRef.current) return;
+    const ratio = computeProgressRatio(e.currentTarget, e.clientX);
+
+    if (scrubbingRef.current) {
+      e.stopPropagation();
+      scrubRatioRef.current = ratio;
+      const dur = clockRef.current.durationMs || durationMs;
+      const targetMs = ratio * dur;
+      applyProgressVisual(ratio, targetMs, true);
+      updateSeekTooltipDom(ratio);
+      return;
+    }
+
+    if (!isHoveringProgress) {
+      setIsHoveringProgress(true);
+    }
+    updateSeekTooltipDom(ratio);
+  };
+
+  const finishProgressScrub = (
+    e: React.PointerEvent<HTMLDivElement>,
+    commit: boolean
+  ) => {
+    if (!scrubbingRef.current) return;
+    e.stopPropagation();
+    scrubbingRef.current = false;
+    setIsScrubbing(false);
+
+    const dur = clockRef.current.durationMs || durationMs;
+    const ratio = commit
+      ? computeProgressRatio(e.currentTarget, e.clientX)
+      : scrubRatioRef.current;
+
+    if (commit && dur > 0) {
+      const targetMs = Math.max(0, Math.min(dur, Math.round(ratio * dur)));
+      const nowPerf = performance.now();
+      seekLockUntilPerfRef.current = nowPerf + 650;
+      seekLockTargetMsRef.current = targetMs;
+      clockRef.current.positionMs = targetMs;
+      clockRef.current.anchorPerfMs = nowPerf;
+      applyProgressVisual(targetMs / dur, targetMs, true);
+      ipcClient.send('media:seek', { positionMs: targetMs });
+    } else {
+      syncProgressDom();
+    }
+
+    if (!volDraggingRef.current) {
+      ipcClient.send('island:pointerCapture', { active: false });
+    }
+
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore if capture already released
+    }
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const inside =
+      e.clientX >= rect.left &&
+      e.clientX <= rect.right &&
+      e.clientY >= rect.top &&
+      e.clientY <= rect.bottom;
+    if (!inside) {
+      setIsHoveringProgress(false);
+    }
   };
 
   // Interactive volume bar pointer & wheel handlers
@@ -1040,9 +1230,38 @@ export const IslandWidget: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Block 6: Full-Width Pill Progress Bar */}
-                  <div className="bento-progress-block">
-                    <div ref={progressFillRef} className="bento-progress-fill" />
+                  {/* Block 6: Full-Width Pill Progress Bar (Seekable for SMTC / Read-only for Kuwo) */}
+                  <div
+                    className={`island-progress-hit${isSeekable ? ' is-seekable' : ''}${
+                      isScrubbing ? ' is-scrubbing' : ''
+                    }${isHoveringProgress ? ' is-hovering' : ''}`}
+                    onPointerEnter={handleProgressPointerEnter}
+                    onPointerLeave={handleProgressPointerLeave}
+                    onPointerDown={handleProgressPointerDown}
+                    onPointerMove={handleProgressPointerMove}
+                    onPointerUp={(e) => finishProgressScrub(e, true)}
+                    onPointerCancel={(e) => finishProgressScrub(e, false)}
+                    onLostPointerCapture={(e) => finishProgressScrub(e, false)}
+                  >
+                    <div
+                      ref={seekTooltipRef}
+                      className={`island-seek-tooltip${
+                        isSeekable && (isHoveringProgress || isScrubbing) ? ' is-visible' : ''
+                      }`}
+                      aria-hidden="true"
+                    >
+                      00:00
+                    </div>
+
+                    <div className="bento-progress-block island-progress-track">
+                      <div ref={progressFillRef} className="bento-progress-fill" />
+                    </div>
+
+                    <div
+                      ref={progressThumbRef}
+                      className="island-progress-thumb"
+                      aria-hidden="true"
+                    />
                   </div>
                 </div>
 

@@ -754,7 +754,7 @@ public sealed class KuwoMusicProvider : IMusicProvider, IMediaControlProvider
     {
         if (_disposed)
         {
-            return new MediaControlCapabilities(false, false, false, false, false, Id);
+            return new MediaControlCapabilities(false, false, false, false, false, false, Id);
         }
 
         IntPtr hwnd = _cachedHwnd;
@@ -766,11 +766,17 @@ public sealed class KuwoMusicProvider : IMusicProvider, IMediaControlProvider
             CanPlayPause: false,
             CanPrevious: false,
             CanNext: false,
+            CanSeek: false,
             CanFocusPlayer: hasWindow,
             ActiveSource: Id);
     }
 
     public Task<bool> ExecuteControlAsync(MediaControlAction action)
+    {
+        return Task.FromResult(false);
+    }
+
+    public Task<bool> SeekAsync(int positionMs)
     {
         return Task.FromResult(false);
     }

@@ -145,7 +145,7 @@ public sealed class CompositeMusicProvider : IMusicProvider, IMediaControlProvid
         var active = ResolveActiveControlProvider();
         return active is not null
             ? active.GetCapabilities()
-            : new MediaControlCapabilities(false, false, false, false, false, "");
+            : new MediaControlCapabilities(false, false, false, false, false, false, "");
     }
 
     public Task<bool> ExecuteControlAsync(MediaControlAction action)
@@ -153,6 +153,14 @@ public sealed class CompositeMusicProvider : IMusicProvider, IMediaControlProvid
         var active = ResolveActiveControlProvider();
         return active is not null
             ? active.ExecuteControlAsync(action)
+            : Task.FromResult(false);
+    }
+
+    public Task<bool> SeekAsync(int positionMs)
+    {
+        var active = ResolveActiveControlProvider();
+        return active is not null
+            ? active.SeekAsync(positionMs)
             : Task.FromResult(false);
     }
 

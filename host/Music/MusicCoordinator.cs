@@ -44,7 +44,7 @@ public sealed class MusicCoordinator : IDisposable
     private int _loadedLyricsDurationMs;
     private bool _durationRefetchAttempted;
     private LyricDocument _currentLyrics = new(false, false, "none", Array.Empty<LyricLine>(), "纯音乐，请欣赏");
-    private MediaControlCapabilities _currentCapabilities = new(false, false, false, false, false, "");
+    private MediaControlCapabilities _currentCapabilities = new(false, false, false, false, false, false, "");
     private volatile IMediaControlProvider? _activeControlProvider;
 
     private CancellationTokenSource? _fetchCts;
@@ -212,6 +212,32 @@ public sealed class MusicCoordinator : IDisposable
         return ctrl.ExecuteControlAsync(action);
     }
 
+    public async Task<bool> SeekPlaybackAsync(int positionMs)
+    {
+        var ctrl = _activeControlProvider;
+        if (_disposed || ctrl is null)
+        {
+            return false;
+        }
+
+        int targetMs = Math.Max(0, positionMs);
+        lock (_stateLock)
+        {
+            if (!_hasSong) return false;
+            if (_currentDurationMs > 0)
+            {
+                targetMs = Math.Clamp(targetMs, 0, _currentDurationMs);
+            }
+        }
+
+        bool ok = await ctrl.SeekAsync(targetMs).ConfigureAwait(false);
+        if (ok && !_disposed)
+        {
+            SeekLocalPositionMs(targetMs);
+        }
+        return ok;
+    }
+
     public bool TryFocusPlayerWindow()
     {
         var ctrl = _activeControlProvider;
@@ -270,7 +296,7 @@ public sealed class MusicCoordinator : IDisposable
     {
         var next = controlProvider is not null
             ? controlProvider.GetCapabilities()
-            : new MediaControlCapabilities(false, false, false, false, false, "");
+            : new MediaControlCapabilities(false, false, false, false, false, false, "");
 
         bool shouldPublish = false;
         lock (_stateLock)

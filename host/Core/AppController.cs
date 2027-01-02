@@ -541,6 +541,35 @@ public sealed class AppController : IDisposable
             _dispatcher.BeginInvoke(() => _musicCoordinator.TryFocusPlayerWindow());
         });
 
+        _ipc.RegisterCommand("media:seek", (_widgetId, payload) =>
+        {
+            if (payload.ValueKind != JsonValueKind.Object ||
+                !payload.TryGetProperty("positionMs", out var posEl))
+            {
+                return;
+            }
+
+            int positionMs;
+            if (posEl.TryGetInt32(out int intPos))
+            {
+                positionMs = intPos;
+            }
+            else if (posEl.TryGetDouble(out double dblPos) && double.IsFinite(dblPos))
+            {
+                positionMs = (int)Math.Clamp(Math.Round(dblPos), 0, int.MaxValue);
+            }
+            else
+            {
+                return;
+            }
+
+            _ = Task.Run(async () =>
+            {
+                try { await _musicCoordinator.SeekPlaybackAsync(positionMs).ConfigureAwait(false); }
+                catch { }
+            });
+        });
+
         _ipc.RegisterCommand("audio:setVolume", (_, payload) =>
         {
             if (payload.ValueKind == JsonValueKind.Object &&

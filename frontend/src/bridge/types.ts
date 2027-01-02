@@ -82,6 +82,7 @@ export interface MediaControlCapabilities {
   canPlayPause: boolean;
   canPrevious: boolean;
   canNext: boolean;
+  canSeek: boolean;
   canFocusPlayer: boolean;
   activeSource: string;
 }

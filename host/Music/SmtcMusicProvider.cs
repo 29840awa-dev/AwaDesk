@@ -50,10 +50,12 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
     private bool _canPlayPause;
     private bool _canPrevious;
     private bool _canNext;
+    private bool _canSeek;
     private bool _hasTimeline;
     private double _timelineBasePosMs;
     private int _timelineEndMs;
     private DateTimeOffset _timelineLastUpdatedUtc;
+    private long _seekGuardUntilTickMs;
 
     public string Id => "spotify";
 
@@ -301,10 +303,12 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             _canPlayPause = false;
             _canPrevious = false;
             _canNext = false;
+            _canSeek = false;
             _hasTimeline = false;
             _timelineBasePosMs = 0;
             _timelineEndMs = 0;
             _timelineLastUpdatedUtc = default;
+            _seekGuardUntilTickMs = 0;
         }
     }
 
@@ -339,6 +343,7 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                                     (controls.IsPlayPauseToggleEnabled || controls.IsPlayEnabled || controls.IsPauseEnabled);
                 bool canPrevious = controls is not null && controls.IsPreviousEnabled;
                 bool canNext = controls is not null && controls.IsNextEnabled;
+                bool canSeek = controls is not null && controls.IsPlaybackPositionEnabled;
 
                 lock (_stateLock)
                 {
@@ -347,6 +352,7 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                     _canPlayPause = canPlayPause;
                     _canPrevious = canPrevious;
                     _canNext = canNext;
+                    _canSeek = canSeek;
                 }
             }
         }
@@ -373,6 +379,15 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             lock (_stateLock)
             {
                 _hasSession = true;
+                if (Environment.TickCount64 < _seekGuardUntilTickMs)
+                {
+                    if (endMs > 0 && _timelineEndMs <= 0)
+                    {
+                        _timelineEndMs = endMs;
+                    }
+                    return;
+                }
+
                 _timelineBasePosMs = posMs;
                 _timelineEndMs = endMs;
                 _timelineLastUpdatedUtc = updatedUtc;
@@ -443,6 +458,7 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
             bool? freshCanPlayPause = null;
             bool? freshCanPrevious = null;
             bool? freshCanNext = null;
+            bool? freshCanSeek = null;
             double? freshPosMs = null;
             int freshEndMs = 0;
             DateTimeOffset freshUpdatedUtc = default;
@@ -458,6 +474,7 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                                         (controls.IsPlayPauseToggleEnabled || controls.IsPlayEnabled || controls.IsPauseEnabled);
                     freshCanPrevious = controls is not null && controls.IsPreviousEnabled;
                     freshCanNext = controls is not null && controls.IsNextEnabled;
+                    freshCanSeek = controls is not null && controls.IsPlaybackPositionEnabled;
                 }
 
                 var tl = session.GetTimelineProperties();
@@ -484,6 +501,7 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                 if (trackChanged)
                 {
                     _localCoverUrl = localCoverUrl ?? "";
+                    _seekGuardUntilTickMs = 0;
                 }
                 else if (!string.IsNullOrWhiteSpace(localCoverUrl))
                 {
@@ -506,30 +524,44 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                 {
                     _canNext = freshCanNext.Value;
                 }
+                if (freshCanSeek.HasValue)
+                {
+                    _canSeek = freshCanSeek.Value;
+                }
 
                 if (freshPosMs.HasValue)
                 {
-                    // Guard against stale end-of-previous-track timeline arriving slightly after MediaPropertiesChanged
-                    bool looksLikePreviousTail =
-                        trackChanged &&
-                        !string.IsNullOrEmpty(prevKey) &&
-                        prevEndMs > 10_000 &&
-                        freshEndMs == prevEndMs &&
-                        freshPosMs.Value >= prevEndMs - 3_000;
-
-                    if (looksLikePreviousTail)
+                    if (!trackChanged && Environment.TickCount64 < _seekGuardUntilTickMs)
                     {
-                        _timelineBasePosMs = 0;
-                        _timelineEndMs = 0;
-                        _timelineLastUpdatedUtc = DateTimeOffset.UtcNow;
-                        _hasTimeline = false;
+                        if (freshEndMs > 0 && _timelineEndMs <= 0)
+                        {
+                            _timelineEndMs = freshEndMs;
+                        }
                     }
                     else
                     {
-                        _timelineBasePosMs = freshPosMs.Value;
-                        _timelineEndMs = freshEndMs;
-                        _timelineLastUpdatedUtc = freshUpdatedUtc;
-                        _hasTimeline = freshEndMs > 0 || freshPosMs.Value > 0;
+                        // Guard against stale end-of-previous-track timeline arriving slightly after MediaPropertiesChanged
+                        bool looksLikePreviousTail =
+                            trackChanged &&
+                            !string.IsNullOrEmpty(prevKey) &&
+                            prevEndMs > 10_000 &&
+                            freshEndMs == prevEndMs &&
+                            freshPosMs.Value >= prevEndMs - 3_000;
+
+                        if (looksLikePreviousTail)
+                        {
+                            _timelineBasePosMs = 0;
+                            _timelineEndMs = 0;
+                            _timelineLastUpdatedUtc = DateTimeOffset.UtcNow;
+                            _hasTimeline = false;
+                        }
+                        else
+                        {
+                            _timelineBasePosMs = freshPosMs.Value;
+                            _timelineEndMs = freshEndMs;
+                            _timelineLastUpdatedUtc = freshUpdatedUtc;
+                            _hasTimeline = freshEndMs > 0 || freshPosMs.Value > 0;
+                        }
                     }
                 }
                 else if (trackChanged)
@@ -765,22 +797,24 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
     {
         if (_disposed)
         {
-            return new MediaControlCapabilities(false, false, false, false, false, Id);
+            return new MediaControlCapabilities(false, false, false, false, false, false, Id);
         }
 
         lock (_stateLock)
         {
             if (!_hasSession)
             {
-                return new MediaControlCapabilities(false, false, false, false, false, Id);
+                return new MediaControlCapabilities(false, false, false, false, false, false, Id);
             }
 
             bool canControl = _canPlayPause || _canPrevious || _canNext;
+            bool canSeek = _canSeek && _timelineEndMs > 0;
             return new MediaControlCapabilities(
                 CanControl: canControl,
                 CanPlayPause: _canPlayPause,
                 CanPrevious: _canPrevious,
                 CanNext: _canNext,
+                CanSeek: canSeek,
                 CanFocusPlayer: true,
                 ActiveSource: Id);
         }
@@ -837,6 +871,52 @@ public sealed class SmtcMusicProvider : IMusicProvider, IMediaControlProvider
                 default:
                     return false;
             }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<bool> SeekAsync(int positionMs)
+    {
+        if (_disposed) return false;
+
+        GlobalSystemMediaTransportControlsSession? session;
+        lock (_sessionLock) { session = _session; }
+        if (session is null) return false;
+
+        int endMs;
+        bool canSeek;
+        lock (_stateLock)
+        {
+            endMs = _timelineEndMs;
+            canSeek = _canSeek;
+        }
+
+        if (!canSeek || endMs <= 0) return false;
+
+        int clampedMs = Math.Clamp(positionMs, 0, endMs);
+        long ticks = (long)clampedMs * 10_000L;
+
+        try
+        {
+            var (ok, res) = await WaitWithTimeoutAsync(
+                session.TryChangePlaybackPositionAsync(ticks).AsTask(),
+                MediaPropsTimeoutMs,
+                _disposeCts.Token).ConfigureAwait(false);
+
+            if (!ok || !res) return false;
+
+            lock (_stateLock)
+            {
+                _timelineBasePosMs = clampedMs;
+                _timelineLastUpdatedUtc = DateTimeOffset.UtcNow;
+                _hasTimeline = true;
+                _seekGuardUntilTickMs = Environment.TickCount64 + 700;
+            }
+
+            return true;
         }
         catch
         {
